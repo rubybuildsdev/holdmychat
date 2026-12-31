@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+auth/
+backups/
+.env
+*.db
+*.db-shm
+*.db-wal
+*.log
+.DS_Store

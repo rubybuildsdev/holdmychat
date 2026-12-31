@@ -1,0 +1,183 @@
+import { config } from "./config.js";
+import {
+  getSettings,
+  modelUsedToday,
+  recordModelUsage,
+  type ContactRow,
+  type Level,
+  type MemoryRow,
+  type MessageRow
+} from "./db.js";
+import type { Category } from "./decision.js";
+
+export type ReplyInput = {
+  contact: Pick<ContactRow, "name" | "level" | "insideJokes" | "notes">;
+  level: Level;
+  insideJokes: string;
+  notes: string;
+  status: string;
+  incoming: string;
+  history: MessageRow[];
+  memories: MemoryRow[];
+  category: Category;
+  sensitive: boolean;
+};
+
+export type ReplyResult = {
+  text: string;
+  model: string;
+  label: string;
+};
+
+const levelGuide: Record<Level, string> = {
+  negative: "jutek, dingin, sangat singkat, tidak bertanya balik, tidak membuka status detail, tetap tidak memaki atau menyerang",
+  stranger: "sopan dan aman, aku/kamu rapi, tidak bercanda, tidak membuka info pribadi, status hanya umum kalau relevan",
+  kenalan: "santai tapi sopan, boleh menyebut status Ruby, boleh bertanya balik seperlunya",
+  akrab: "lu/gue, kalimat pendek santai, boleh bercanda dan meledek ringan, boleh melanjutkan obrolan",
+  super: "gaya chat paling bebas, lu/gue, partikel gamau engga iya si gatau ga kaya masi kayanya boleh dipakai natural, boleh iseng dan meledek ringan"
+};
+
+export function buildPrompt(input: ReplyInput): string {
+  const parts = [
+    "Kamu bot WhatsApp-nya Ruby. Kamu bukan Ruby dan tidak berpura-pura jadi Ruby. Sebut Ruby sebagai orang ketiga.",
+    "Balas singkat seperti chat WhatsApp, maksimal 3 kalimat pendek. Jangan mengarang jadwal, lokasi, kegiatan, atau info pribadi Ruby.",
+    "Jangan menerima, menolak, atau menjanjikan ajakan, pertemuan, uang, file, atau keputusan apa pun atas nama Ruby.",
+    `Gaya ke kontak ini: ${levelGuide[input.level]}.`,
+    `Nama kontak: ${input.contact.name || "tidak dikenal"}.`
+  ];
+  if (input.status) parts.push(`Status Ruby sekarang: ${input.status}. Sebut hanya kalau relevan dan jangan diulang terus.`);
+  if (input.insideJokes && input.level !== "negative" && input.level !== "stranger") {
+    parts.push(`Inside joke kontak ini: ${input.insideJokes}. Pakai hanya kalau momennya nyambung, jangan dipaksa, jangan dijelaskan.`);
+  }
+  if (input.notes) parts.push(`Catatan kontak: ${input.notes}.`);
+  if (input.memories.length > 0) {
+    parts.push(`Ingatan relevan: ${input.memories.map((item) => item.text).join("; ")}.`);
+  }
+  return parts.join("\n");
+}
+
+const currentWeights = new Map<string, number>();
+const cooldownUntil = new Map<string, number>();
+
+export function resetModelRotationForTest(): void {
+  currentWeights.clear();
+  cooldownUntil.clear();
+}
+
+function availableModels(sensitive: boolean) {
+  const settings = getSettings();
+  const now = Date.now();
+  const enabled = settings.models.filter((model) => model.enabled && model.weight > 0 && model.name.trim());
+  const usable = enabled.filter((model) => {
+    if ((cooldownUntil.get(model.name) ?? 0) > now) return false;
+    if (model.dailyQuota > 0 && modelUsedToday(model.name).used >= model.dailyQuota) return false;
+    return true;
+  });
+  const pool = usable.length > 0 ? usable : enabled;
+  if (sensitive && pool.length > 0) {
+    const best = [...pool].sort((a, b) => b.weight - a.weight)[0];
+    return [best, ...pool.filter((model) => model.name !== best.name)];
+  }
+  return pool;
+}
+
+function pickWeighted(models: ReturnType<typeof availableModels>) {
+  const total = models.reduce((sum, model) => sum + model.weight, 0);
+  let best = models[0];
+  let bestValue = -Infinity;
+  for (const model of models) {
+    const value = (currentWeights.get(model.name) ?? 0) + model.weight;
+    currentWeights.set(model.name, value);
+    if (value > bestValue) {
+      bestValue = value;
+      best = model;
+    }
+  }
+  currentWeights.set(best.name, (currentWeights.get(best.name) ?? 0) - total);
+  return best;
+}
+
+function mockReply(input: ReplyInput, modelName: string): string {
+  if (modelName.includes("mock-fail")) throw new Error("model mock sengaja gagal");
+  const statusPart = input.status ? `si Ruby lagi ${input.status}` : "si Ruby lagi belum bisa balas";
+  if (input.level === "negative") return "lagi sibuk, kenapa";
+  if (input.level === "stranger") return `halo, gua bot-nya Ruby. ${statusPart}, ada keperluan apa ya?`;
+  if (input.level === "kenalan") return `halo, gua bot-nya Ruby. ${statusPart}, ada apa nih?`;
+  if (input.level === "super") return `woi, gua bot-nya Ruby. ${statusPart}, tumben nyariin, ada apa`;
+  return `halo, gua bot-nya Ruby. ${statusPart}, ada apa nih`;
+}
+
+async function callGemini(modelName: string, input: ReplyInput): Promise<string> {
+  if (config.mockModel || modelName.startsWith("mock")) {
+    return mockReply(input, modelName);
+  }
+  if (!config.geminiApiKey) {
+    throw new Error("GEMINI_API_KEY belum diisi di file .env lokal");
+  }
+  const history = input.history.slice(-12).map((message) => ({
+    role: message.fromMe ? "model" : "user",
+    parts: [{ text: message.text }]
+  }));
+  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-goog-api-key": config.geminiApiKey
+    },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: buildPrompt(input) }] },
+      contents: [...history, { role: "user", parts: [{ text: input.incoming }] }],
+      generationConfig: { temperature: 0.8, maxOutputTokens: 220 }
+    })
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`Gemini ${response.status}: ${detail.slice(0, 240)}`);
+  }
+  const data = await response.json() as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const text = data.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("").trim() ?? "";
+  if (!text) throw new Error("Gemini mengembalikan balasan kosong");
+  return text;
+}
+
+export async function generateReply(input: ReplyInput): Promise<ReplyResult> {
+  const models = availableModels(input.sensitive);
+  if (models.length === 0) throw new Error("tidak ada model aktif");
+  const ordered = input.sensitive ? models : [pickWeighted(models), ...models];
+  const tried = new Set<string>();
+  let lastError: Error | null = null;
+  for (const model of ordered) {
+    if (tried.has(model.name)) continue;
+    tried.add(model.name);
+    try {
+      const text = await callGemini(model.name, input);
+      recordModelUsage(model.name, true);
+      return { text, model: model.name, label: model.label };
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error("model gagal");
+      recordModelUsage(model.name, false);
+      cooldownUntil.set(model.name, Date.now() + 10 * 60_000);
+    }
+  }
+  throw lastError ?? new Error("semua model gagal");
+}
+
+export function quotaWarning(): string | null {
+  const settings = getSettings();
+  for (const model of settings.models.filter((item) => item.enabled)) {
+    if (model.dailyQuota <= 0) continue;
+    const used = modelUsedToday(model.name).used;
+    const remaining = Math.max(0, Math.round(((model.dailyQuota - used) / model.dailyQuota) * 100));
+    const threshold = [...settings.quotaWarnPercents].sort((a, b) => a - b).find((value) => remaining <= value);
+    if (threshold !== undefined) {
+      return `sisa kuota ${model.label} sekitar ${remaining} persen`;
+    }
+  }
+  return null;
+}
+
+export function isLowQuota(): boolean {
+  return quotaWarning() !== null;
+}
