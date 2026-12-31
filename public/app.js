@@ -30,7 +30,7 @@ const DEFAULT_SETTINGS = {
   backupEnabled: true,
   backupIntervalHours: 24,
   backupKeep: 7,
-  theme: { preset: "wa-dark", mode: "dark", accent: "#00a884", chatBg: "#0b141a" }
+  theme: { preset: "wa-light", mode: "light", accent: "#00a884", chatBg: "#f4f4f5" }
 };
 
 let S = {
@@ -111,6 +111,14 @@ function maskPhone(value) {
   return "•••" + digits.slice(-4);
 }
 
+const AVATAR_COLORS = ["#7c3aed", "#b45309", "#0369a1", "#be185d", "#15803d", "#0f766e", "#c2410c", "#4338ca"];
+function avatarStyle(name) {
+  const text = String(name || "?");
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+  return `style="background:${AVATAR_COLORS[hash % AVATAR_COLORS.length]};color:#ffffff"`;
+}
+
 function chatDisplayName(chat) {
   if (chat.name && !/^\d{7,}$/.test(String(chat.name).replace(/[\s+-]/g, ""))) return chat.name;
   const contact = contactForChat(chat);
@@ -172,8 +180,8 @@ function settings() {
 
 function applyTheme(theme) {
   const safe = { ...DEFAULT_SETTINGS.theme, ...(theme || {}) };
-  document.body.dataset.preset = safe.preset || "wa-dark";
-  document.body.dataset.mode = safe.mode === "light" ? "light" : "dark";
+  document.body.dataset.preset = safe.preset || "wa-light";
+  document.body.dataset.mode = safe.mode === "dark" ? "dark" : "light";
   if (/^#[0-9a-f]{6}$/i.test(safe.accent || "")) {
     document.body.style.setProperty("--accent", safe.accent);
     document.body.style.setProperty("--accent-dark", safe.accent);
@@ -300,10 +308,10 @@ function renderConnection() {
 
 function renderTabBadges() {
   const waiting = S.drafts.filter((draft) => draft.status === "pending" || !draft.status).length;
-  document.querySelectorAll(".tab[data-tab]").forEach((tab) => {
+  document.querySelectorAll(".tab[data-tab], .rail-btn[data-rail]").forEach((tab) => {
     const old = tab.querySelector(".tab-count");
     if (old) old.remove();
-    if (tab.dataset.tab === "kontrol" && waiting > 0) {
+    if ((tab.dataset.tab === "kontrol" || tab.dataset.rail === "kontrol") && waiting > 0) {
       const badge = document.createElement("span");
       badge.className = "tab-count";
       badge.textContent = waiting;
@@ -327,11 +335,10 @@ function renderChats() {
     const initial = (name || "?").trim().slice(0, 1).toUpperCase() || "?";
     return `
       <button type="button" class="chat-item ${chat.jid === ui.activeJid ? "active" : ""}" data-action="chat-open" data-jid="${esc(chat.jid)}">
-        <span class="chat-avatar">${esc(initial)}</span>
+        <span class="chat-avatar" ${avatarStyle(name)}>${esc(initial)}</span>
         <span class="chat-main">
           <span class="chat-name-row">
             <span class="chat-name">${esc(name)}</span>
-            ${contact ? `<span class="chip">${esc(LEVEL_LABELS[contact.level] || contact.level)}</span>` : ""}
             ${contact && contact.mode !== "auto" ? `<span class="chip ${contact.mode === "block" ? "danger-chip" : "warn"}">${esc(MODE_LABELS[contact.mode] || contact.mode)}</span>` : ""}
           </span>
           <span class="chat-preview">${esc(chat.lastMessage || "")}</span>
@@ -380,7 +387,7 @@ function renderMessages() {
         <span>${esc(message.text)}</span>
         <span class="bubble-meta">
           ${message.category ? `<span class="chip">${esc(message.category)}</span>` : ""}
-          <time>${esc(fmtTime(message.createdAt))}</time>
+          <time>${esc(fmtTime(message.createdAt))}${message.fromMe ? " &#10003;&#10003;" : ""}</time>
         </span>
       </div>`;
   }).join("");
@@ -468,7 +475,7 @@ function renderDrafts() {
   });
   if (focusInside("draftsBox")) return;
   el("draftsBox").innerHTML = `
-    <div class="block">
+    <div class="block draft-block ${drafts.length ? "has-drafts" : ""}">
       <div class="block-head">
         <h3>Draf menunggu</h3>
         <span class="chip ${drafts.length ? "warn" : ""}">${drafts.length} draf</span>
@@ -618,7 +625,7 @@ function renderKontakList() {
       <div class="block-head"><h3>Kontak tersimpan</h3><span class="muted">${S.contacts.length} orang</span></div>
       ${S.contacts.length ? S.contacts.map((contact) => `
         <button type="button" class="contact-item ${contact.id === ui.selectedContactId ? "active" : ""}" data-action="contact-select" data-id="${esc(contact.id)}">
-          <span class="chat-avatar">${esc((contact.name || "?").trim().slice(0, 1).toUpperCase() || "?")}</span>
+          <span class="chat-avatar" ${avatarStyle(contact.name)}>${esc((contact.name || "?").trim().slice(0, 1).toUpperCase() || "?")}</span>
           <span class="chat-main">
             <span class="chat-name">${esc(contact.name)}</span>
             <span class="contact-sub">${esc(maskPhone(contact.phone))}, ${esc(LEVEL_LABELS[contact.level] || contact.level)}, mode ${esc(MODE_LABELS[contact.mode] || contact.mode)}</span>
@@ -1098,6 +1105,7 @@ async function saveSettings(next, force, message) {
 
 function setTab(tab) {
   ui.tab = tab;
+  document.querySelectorAll(".rail-btn[data-rail]").forEach((item) => item.classList.toggle("active", item.dataset.rail === tab));
   document.querySelectorAll(".tab[data-tab]").forEach((item) => item.classList.toggle("active", item.dataset.tab === tab));
   document.querySelectorAll(".pane").forEach((pane) => pane.classList.toggle("active", pane.id === "pane-" + tab));
 }
@@ -1105,7 +1113,11 @@ function setTab(tab) {
 function setMobileView(view) {
   document.body.dataset.mobileView = view;
   document.querySelectorAll(".bottom-nav button").forEach((item) => item.classList.toggle("active", item.dataset.nav === view));
-  if (view !== "chat") setTab(view);
+  if (view === "chat") {
+    document.querySelectorAll(".rail-btn[data-rail]").forEach((item) => item.classList.toggle("active", item.dataset.rail === "chat"));
+  } else {
+    setTab(view);
+  }
 }
 
 function openPanel(tab) {
@@ -1508,6 +1520,17 @@ document.addEventListener("keydown", (event) => {
 
 document.querySelectorAll(".tab[data-tab]").forEach((tab) => {
   tab.addEventListener("click", () => setTab(tab.dataset.tab));
+});
+document.querySelectorAll(".rail-btn[data-rail]").forEach((button) => {
+  button.addEventListener("click", () => {
+    if (button.dataset.rail === "chat") {
+      document.body.classList.remove("chat-open");
+      setMobileView("chat");
+      closeDrawer();
+    } else {
+      openPanel(button.dataset.rail);
+    }
+  });
 });
 document.querySelectorAll(".bottom-nav button").forEach((button) => {
   button.addEventListener("click", () => {

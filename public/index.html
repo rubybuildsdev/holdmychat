@@ -6,7 +6,7 @@
   <title>Bot WhatsApp Ruby</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
-<body data-mobile-view="chat" data-preset="wa-dark" data-mode="dark">
+<body data-mobile-view="chat" data-preset="wa-light" data-mode="light">
   <header class="topbar">
     <div class="brand">
       <div class="avatar brand-avatar">R</div>
@@ -23,6 +23,17 @@
   </header>
 
   <main class="layout">
+    <nav class="rail" aria-label="Kategori">
+      <p class="rail-label">Menu</p>
+      <button type="button" class="rail-btn active" data-rail="chat"><span class="rail-mark">&#9684;</span><span class="rail-text">Chat</span></button>
+      <button type="button" class="rail-btn" data-rail="kontrol"><span class="rail-mark">&#9673;</span><span class="rail-text">Kontrol</span></button>
+      <button type="button" class="rail-btn" data-rail="kontak"><span class="rail-mark">&#9786;</span><span class="rail-text">Kontak</span></button>
+      <p class="rail-label">Alat</p>
+      <button type="button" class="rail-btn" data-rail="simulator"><span class="rail-mark">&#9655;</span><span class="rail-text">Simulator</span></button>
+      <button type="button" class="rail-btn" data-rail="pengaturan"><span class="rail-mark">&#9881;</span><span class="rail-text">Pengaturan</span></button>
+      <p class="rail-foot">bot memperkenalkan diri sebagai bot Ruby, ajakan selalu menunggu lu</p>
+    </nav>
+
     <section class="panel chats-panel" aria-label="Daftar chat">
       <div class="panel-head">
         <h2>Chat</h2>
