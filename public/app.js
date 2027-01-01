@@ -30,7 +30,7 @@ const DEFAULT_SETTINGS = {
   backupEnabled: true,
   backupIntervalHours: 24,
   backupKeep: 7,
-  theme: { preset: "wa-light", mode: "light", accent: "#00a884", chatBg: "#f4f4f5" }
+  theme: { preset: "wa-light", mode: "light", accent: "#00a884", chatBg: "#efeae2", design: "streak-wa" }
 };
 
 let S = {
@@ -111,12 +111,13 @@ function maskPhone(value) {
   return "•••" + digits.slice(-4);
 }
 
-const AVATAR_COLORS = ["#7c3aed", "#b45309", "#0369a1", "#be185d", "#15803d", "#0f766e", "#c2410c", "#4338ca"];
+const AVATAR_COLORS = [["#d9fdd3", "#075e54"], ["#fde68a", "#92400e"], ["#bae6fd", "#075985"], ["#fbcfe8", "#9d174d"], ["#bbf7d0", "#166534"], ["#99f6e4", "#115e59"], ["#fed7aa", "#9a3412"], ["#ddd6fe", "#5b21b6"]];
 function avatarStyle(name) {
   const text = String(name || "?");
   let hash = 0;
   for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
-  return `style="background:${AVATAR_COLORS[hash % AVATAR_COLORS.length]};color:#ffffff"`;
+  const pair = AVATAR_COLORS[hash % AVATAR_COLORS.length];
+  return `style="background:${pair[0]};color:${pair[1]}"`;
 }
 
 function chatDisplayName(chat) {
@@ -172,7 +173,8 @@ async function api(method, url, body) {
 function settings() {
   const merged = { ...structuredClone(DEFAULT_SETTINGS), ...(S.settings || {}) };
   merged.limits = { ...DEFAULT_SETTINGS.limits, ...((S.settings && S.settings.limits) || {}) };
-  merged.theme = { ...DEFAULT_SETTINGS.theme, ...((S.settings && S.settings.theme) || {}) };
+  const savedTheme = (S.settings && S.settings.theme) || {};
+  merged.theme = savedTheme.design === "streak-wa" ? { ...DEFAULT_SETTINGS.theme, ...savedTheme } : { ...DEFAULT_SETTINGS.theme };
   if (!Array.isArray(merged.models)) merged.models = [];
   if (!Array.isArray(merged.quotaWarnPercents) || !merged.quotaWarnPercents.length) merged.quotaWarnPercents = [20, 5];
   return merged;
@@ -184,7 +186,7 @@ function applyTheme(theme) {
   document.body.dataset.mode = safe.mode === "dark" ? "dark" : "light";
   if (/^#[0-9a-f]{6}$/i.test(safe.accent || "")) {
     document.body.style.setProperty("--accent", safe.accent);
-    document.body.style.setProperty("--accent-dark", safe.accent);
+    document.body.style.setProperty("--accent-dark", `color-mix(in srgb, ${safe.accent} 82%, black)`);
   } else {
     document.body.style.removeProperty("--accent");
     document.body.style.removeProperty("--accent-dark");
@@ -387,7 +389,7 @@ function renderMessages() {
         <span>${esc(message.text)}</span>
         <span class="bubble-meta">
           ${message.category ? `<span class="chip">${esc(message.category)}</span>` : ""}
-          <time>${esc(fmtTime(message.createdAt))}${message.fromMe ? " &#10003;&#10003;" : ""}</time>
+          <time>${esc(fmtTime(message.createdAt))}${message.fromMe ? ` <span class="tick">&#10003;&#10003;</span>` : ""}</time>
         </span>
       </div>`;
   }).join("");
@@ -401,14 +403,27 @@ function segmented(name, value, options) {
 
 function renderKontrol(force) {
   ensureSkeleton("pane-kontrol", `
+    <div id="kontrolHead"></div>
     <div id="kontrolTop" data-guard="kontrolTop"></div>
     <div id="draftsBox"></div>
     <div id="usageBox"></div>
     <div id="logsBox"></div>`);
+  renderKontrolHead();
   if (!guardBlocked("kontrolTop", force)) renderKontrolTop();
   renderDrafts();
   renderUsage();
   renderLogs();
+}
+
+function pageHead(label, title, sub) {
+  return `<div class="page-head"><p class="page-label">${esc(label)}</p><h2 class="page-title">${title}</h2><p class="page-sub">${esc(sub)}</p></div>`;
+}
+
+function renderKontrolHead() {
+  const waiting = S.drafts.filter((draft) => draft.status === "pending" || !draft.status).length;
+  const title = waiting ? `${waiting} draf <span>menunggu</span>` : `bot lagi <span>jaga</span>`;
+  const sub = waiting ? "ajakan dan topik sensitif ga dijawab bot sebelum lu putuskan" : "ga ada yang nunggu, semua aman";
+  el("kontrolHead").innerHTML = pageHead((CONNECTION_LABELS[S.connection.state] || "dashboard lokal") + (S.botEnabled ? ", bot nyala" : ", bot mati"), title, sub);
 }
 
 function renderKontrolTop() {
@@ -435,7 +450,7 @@ function renderKontrolTop() {
       </div>
     </div>
     <div class="block">
-      <div class="block-head"><h3>Status lu sekarang</h3></div>
+      <div class="block-head"><h3>Status lu</h3></div>
       <p class="muted">${status.status ? "aktif: " + esc(status.status) + (status.expiresAt ? ", sampai " + esc(fmtTime(status.expiresAt)) : ", sampai diganti") : "status kosong, bot jawab biasa"}</p>
       <div class="row">
         <input id="statusInput" type="text" maxlength="80" placeholder="misal lagi makan" value="${esc(status.status || "")}">
@@ -513,7 +528,7 @@ function renderUsage() {
   const dangerAt = thresholds[thresholds.length - 1] ?? 5;
   el("usageBox").innerHTML = `
     <div class="block">
-      <div class="block-head"><h3>Kuota model hari ini</h3></div>
+      <div class="block-head"><h3>Kuota hari ini</h3></div>
       <div class="stat-grid">
         <div class="stat"><strong>${esc(today.total ?? 0)}</strong><span>total</span></div>
         <div class="stat"><strong>${esc(today.friend ?? 0)}</strong><span>teman</span></div>
@@ -532,7 +547,7 @@ function renderUsage() {
           <div class="bar ${level}"><span style="width:${remaining}%"></span></div>
           <div class="usage-top">
             <span class="muted">terpakai ${esc(model.usedToday ?? 0)} dari ${esc(model.dailyQuota ?? 0)}, error ${esc(model.errorsToday ?? 0)}</span>
-            <strong>${esc(Math.round(remaining))}% sisa</strong>
+            <span class="usage-big">${esc(Math.round(remaining))}<span>%</span></span>
           </div>
           ${remaining <= warnAt ? `<span class="chip ${remaining <= dangerAt ? "danger-chip" : "warn"}">peringatan, sisa kuota tinggal ${esc(Math.round(remaining))}%</span>` : ""}
         </div>`;
@@ -544,7 +559,7 @@ function renderLogs() {
   const logs = [...S.logs].slice(-120).reverse();
   el("logsBox").innerHTML = `
     <div class="block">
-      <div class="block-head"><h3>Log realtime</h3><span class="muted">${S.logs.length} baris</span></div>
+      <div class="block-head"><h3>Riwayat log</h3><span class="muted">${S.logs.length} baris</span></div>
       <div class="log-list">
         ${logs.length ? logs.map((log) => `
           <div class="log-item ${log.level === "error" ? "error" : log.level === "warn" ? "warn" : ""}">
@@ -581,10 +596,12 @@ function sliderLevel(id) {
 
 function renderKontak(force) {
   ensureSkeleton("pane-kontak", `
+    <div id="kontakHead"></div>
     <div id="kontakAdd" data-guard="kontakAdd"></div>
     <div id="kontakList"></div>
     <div id="kontakDetail" data-guard="kontakDetail"></div>
     <div id="kontakMemory" data-guard="kontakMemory"></div>`);
+  el("kontakHead").innerHTML = pageHead(S.contacts.length + " kontak tersimpan", `kontak <span>lu</span>`, "level kedekatan dan inside joke tiap orang diatur di sini");
   if (!guardBlocked("kontakAdd", force)) renderKontakAdd();
   renderKontakList();
   if (!guardBlocked("kontakDetail", force)) renderKontakDetail();
@@ -743,9 +760,11 @@ function renderKontakMemory() {
 
 function renderSimulator(force) {
   ensureSkeleton("pane-simulator", `
+    <div id="simHead"></div>
     <div id="simForm" data-guard="simForm"></div>
     <div id="simResults"></div>
     <div id="simExamples"></div>`);
+  el("simHead").innerHTML = pageHead("simulasi doang, ga ngirim apa pun", `coba <span>balasan</span>`, "tes persona dan level kedekatan tanpa ganggu siapa pun");
   if (!guardBlocked("simForm", force)) renderSimForm();
   renderSimResults();
   renderSimExamples();
@@ -755,8 +774,7 @@ function renderSimForm() {
   const status = S.rubyStatus ? S.rubyStatus.status || "" : "";
   el("simForm").innerHTML = `
     <div class="block">
-      <div class="block-head"><h3>Coba balasan bot</h3></div>
-      <p class="muted">simulasi doang, ga ngirim apa pun ke WhatsApp</p>
+      <div class="block-head"><h3>Pesan contoh</h3></div>
       <div class="field">
         <label for="simContact">Kontak contoh</label>
         <select id="simContact">
@@ -885,8 +903,9 @@ function selectField(id, label, value, options, hint) {
 }
 
 function renderPengaturan(force) {
-  ensureSkeleton("pane-pengaturan", `<div id="settingsBox" data-guard="settingsBox"></div>`);
+  ensureSkeleton("pane-pengaturan", `<div id="settingsHead"></div><div id="settingsBox" data-guard="settingsBox"></div>`);
   if (guardBlocked("settingsBox", force)) return;
+  el("settingsHead").innerHTML = pageHead("semua aturan bisa diubah", `atur <span>botnya</span>`, "perilaku, batas, model, tema, backup, dan PIN");
   const current = settings();
   const models = [...current.models];
   while (models.length < 2) models.push({ name: "", label: "", weight: 1, enabled: true, dailyQuota: 100 });
@@ -1092,7 +1111,8 @@ function collectSettings() {
       preset: el("setThemePreset").value,
       mode: el("setThemeMode").value,
       accent: el("setThemeAccent").value,
-      chatBg: el("setThemeChatBg").value
+      chatBg: el("setThemeChatBg").value,
+      design: "streak-wa"
     }
   };
 }
@@ -1105,6 +1125,7 @@ async function saveSettings(next, force, message) {
 
 function setTab(tab) {
   ui.tab = tab;
+  document.body.dataset.view = tab;
   document.querySelectorAll(".rail-btn[data-rail]").forEach((item) => item.classList.toggle("active", item.dataset.rail === tab));
   document.querySelectorAll(".tab[data-tab]").forEach((item) => item.classList.toggle("active", item.dataset.tab === tab));
   document.querySelectorAll(".pane").forEach((pane) => pane.classList.toggle("active", pane.id === "pane-" + tab));
@@ -1124,9 +1145,6 @@ function openPanel(tab) {
   setTab(tab);
   if (window.innerWidth <= 760) {
     setMobileView(tab);
-  } else if (window.innerWidth <= 1250) {
-    document.body.classList.add("drawer-open");
-    el("drawerBackdrop").classList.remove("hidden");
   }
 }
 
@@ -1524,6 +1542,8 @@ document.querySelectorAll(".tab[data-tab]").forEach((tab) => {
 document.querySelectorAll(".rail-btn[data-rail]").forEach((button) => {
   button.addEventListener("click", () => {
     if (button.dataset.rail === "chat") {
+      document.body.dataset.view = "chat";
+      document.querySelectorAll(".rail-btn[data-rail]").forEach((item) => item.classList.toggle("active", item.dataset.rail === "chat"));
       document.body.classList.remove("chat-open");
       setMobileView("chat");
       closeDrawer();
