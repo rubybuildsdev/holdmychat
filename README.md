@@ -4,6 +4,8 @@
 
 A local WhatsApp stand-in powered by Gemini. It runs on your own machine with Node.js and a web dashboard, supports multiple accounts in one app (for example, a daily personal number and a second number for OTP, business, or testing), and stays honest about being a bot. It refers to the account owner in the third person and does not accept or decline real-world invitations on their behalf.
 
+![HoldMyChat dashboard preview](docs/preview.png)
+
 ## Quickstart
 
 ### 1. Prerequisites
@@ -121,3 +123,7 @@ Remove-Item -Recurse -Force holdmychat
 ## Privacy
 
 The `data` directory, `.env` file, WhatsApp sessions, chat messages, contact numbers, and private memories are excluded from GitHub. The repository only contains source code, an empty env template, and documentation.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
