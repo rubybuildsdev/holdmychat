@@ -117,6 +117,8 @@ function ensureColumn(table: string, column: string, definition: string): void {
 }
 
 ensureColumn("chats", "contact_id", "INTEGER");
+ensureColumn("chats", "archived", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn("chats", "pinned", "INTEGER NOT NULL DEFAULT 0");
 ensureColumn("messages", "category", "TEXT NOT NULL DEFAULT ''");
 
 export type Level = "negative" | "stranger" | "kenalan" | "akrab" | "super";
@@ -189,6 +191,8 @@ export type ChatRow = {
   lastAt: number;
   unread: number;
   contactId: number | null;
+  archived: number;
+  pinned: number;
 };
 
 export type MessageRow = {
@@ -488,8 +492,8 @@ export function ensureContactForChat(jid: string, altJid: string | null, name: s
 
 export function listChats(): ChatRow[] {
   return db.prepare(`
-    SELECT jid, alt_jid AS altJid, name, last_message AS lastMessage, last_at AS lastAt, unread, contact_id AS contactId
-    FROM chats ORDER BY last_at DESC LIMIT 100
+    SELECT jid, alt_jid AS altJid, name, last_message AS lastMessage, last_at AS lastAt, unread, contact_id AS contactId, archived, pinned
+    FROM chats ORDER BY pinned DESC, last_at DESC LIMIT 100
   `).all() as ChatRow[];
 }
 
@@ -567,6 +571,38 @@ export function saveMessage(input: IncomingMessage): MessageRow | null {
 export function markChatRead(jid: string): void {
   db.prepare("UPDATE chats SET unread = 0 WHERE jid = ?").run(jid);
   broadcast("chats", listChats());
+}
+
+export function deleteMessages(ids: number[]): void {
+  const stmt = db.prepare("DELETE FROM messages WHERE id = ?");
+  for (const id of ids) stmt.run(id);
+}
+
+export function chatAction(jid: string, action: string): void {
+  if (action === "archive") db.prepare("UPDATE chats SET archived = 1 WHERE jid = ?").run(jid);
+  else if (action === "unarchive") db.prepare("UPDATE chats SET archived = 0 WHERE jid = ?").run(jid);
+  else if (action === "pin") db.prepare("UPDATE chats SET pinned = 1 WHERE jid = ?").run(jid);
+  else if (action === "unpin") db.prepare("UPDATE chats SET pinned = 0 WHERE jid = ?").run(jid);
+  else if (action === "clear") {
+    db.prepare("DELETE FROM messages WHERE chat_jid = ?").run(jid);
+    db.prepare("DELETE FROM drafts WHERE chat_jid = ?").run(jid);
+    db.prepare("UPDATE chats SET last_message = '', unread = 0 WHERE jid = ?").run(jid);
+    broadcast("drafts", listDrafts());
+  } else if (action === "delete") {
+    clearChat(jid);
+    return;
+  } else {
+    throw new Error("aksi chat tidak dikenal");
+  }
+  broadcast("chats", listChats());
+}
+
+export function clearChat(jid: string): void {
+  db.prepare("DELETE FROM messages WHERE chat_jid = ?").run(jid);
+  db.prepare("DELETE FROM drafts WHERE chat_jid = ?").run(jid);
+  db.prepare("DELETE FROM chats WHERE jid = ?").run(jid);
+  broadcast("chats", listChats());
+  broadcast("drafts", listDrafts());
 }
 
 export function createDraft(input: Omit<DraftRow, "id" | "status" | "createdAt">): DraftRow {

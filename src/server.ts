@@ -31,6 +31,9 @@ import {
   listMessages,
   listProposals,
   listSimulatorExamples,
+  chatAction,
+  deleteMessages,
+  clearChat,
   markChatRead,
   normalizePhone,
   relevantMemories,
@@ -282,6 +285,30 @@ export function startServer(): http.Server {
         const body = await readJson(request);
         if (typeof body.jid === "string") markChatRead(body.jid);
         sendJson(response, 200, { ok: true });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/api/messages/delete") {
+        const body = await readJson(request);
+        const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter((id) => Number.isFinite(id)) : [];
+        deleteMessages(ids);
+        broadcastState();
+        sendJson(response, 200, { ok: true, state: statePayload(request) });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/api/chats/action") {
+        const body = await readJson(request);
+        if (typeof body.jid !== "string" || !body.jid || typeof body.action !== "string") throw new Error("chat tidak ditemukan");
+        chatAction(body.jid, body.action);
+        broadcastState();
+        sendJson(response, 200, { ok: true, state: statePayload(request) });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/api/chats/clear") {
+        const body = await readJson(request);
+        if (typeof body.jid !== "string" || !body.jid) throw new Error("chat tidak ditemukan");
+        clearChat(body.jid);
+        broadcastState();
+        sendJson(response, 200, { ok: true, state: statePayload(request) });
         return;
       }
       if (method === "POST" && url.pathname === "/api/contacts") {
