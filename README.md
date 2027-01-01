@@ -1,84 +1,123 @@
 # HoldMyChat
 
-Wakil balas WhatsApp lokal berbasis Gemini yang jalan di laptop atau PC lewat Node.js dan dashboard web. Mendukung banyak akun dalam satu aplikasi (misal akun utama buat harian dan akun kedua buat OTP, bisnis, atau testing). HoldMyChat mengaku terus terang sebagai bot milik pemilik akun dan menyebut pemiliknya sebagai orang ketiga. Untuk ajakan atau keputusan penting, bot tidak menerima atau menolak atas nama pemilik.
+[English](README.md) | [Bahasa Indonesia](README.id.md)
 
-## Fitur
+A local WhatsApp stand-in powered by Gemini. It runs on your own machine with Node.js and a web dashboard, supports multiple accounts in one app (for example, a daily personal number and a second number for OTP, business, or testing), and stays honest about being a bot. It refers to the account owner in the third person and does not accept or decline real-world invitations on their behalf.
 
-- Multi-akun terpisah di `data/accounts/<id>/` dengan saklar bot yang terpisah dari koneksi WhatsApp. Chat pribadi tetap masuk dashboard walau bot mati, sedangkan pesan grup bisa diabaikan atau dicatat di log saja.
-- Target balas punya tiga mode: `semua orang`, `hanya terpilih` (kontak dan nomor tambahan), dan `kecuali`.
-- Gaya ngetik bisa dipilih langsung dari Pengaturan: santai (`lu/gue`), ramah (`aku/kamu`), formal/bisnis (`saya/Anda`), atau tulis instruksi gaya custom sendiri.
-- Zona waktu bisa diatur ke `WIB`, `WITA`, `WIT`, atau otomatis mengikuti sistem supaya bot tahu jam dan tanggal saat ini ketika relevan.
-- Prompt Gemini mendukung lima level kedekatan per kontak, catatan kontak, inside joke, dan ingatan relevan.
-- Status pemilik (`Status lu`) bisa diganti cepat dari bar di sidebar Chat. Klik buat buka popup, pilih preset biar langsung aktif, atau ketik status custom dengan batas waktu.
-- Otak keputusan memilah pesan santai, info, ajakan, sensitif, dan spam. Ajakan dan topik sensitif ditahan sesuai pengaturan.
-- Pesan beruntun digabung, jeda balas diacak, tanda dibaca dan indikator mengetik bisa diatur. Saat pecah bubble aktif, baris baru (`\n`) otomatis dikirim sebagai bubble terpisah dan baris di atas 180 huruf dipecah per kalimat (maksimal 4 bubble).
-- Dashboard mendukung balas (quote) pesan tertentu, reaksi emoji, simpan stiker masuk ke koleksi bot, dan cek status online singkat yang langsung kembali offline.
-- Auto-stiker memakai koleksi lokal (`[stiker:ID]`) dengan cooldown 3 menit per chat dan otomatis dilewati kalau pesan masuk cuma tawa pendek (`wkwk`, `haha`, `ngakak`). Untuk stiker masuk tanpa teks, bot hanya memberi reaksi singkat tanpa mendeskripsikan gambarnya.
-- Rasio bobot dan status aktif model AI diatur per akun, sementara kuota harian tersinkron secara global karena memakai satu API key.
-- Auto-learning dua lapis: info ringan tersimpan otomatis, info pribadi menunggu persetujuan di dashboard.
-- Menu Tema terpisah menjadi Mode (`terang` atau `gelap`) dan Palet (`WhatsApp`, `Midnight`, `Sakura`, `Ocean`) dengan color picker hex, tombol reset warna, dan auto-save.
-- Backup otomatis menyimpan pengaturan, kontak, persona, dan ingatan tanpa menyertakan API key, sesi WhatsApp, atau isi chat.
+## Quickstart
 
-## Cara menjalankan
+### 1. Prerequisites
 
-Butuh Node.js 20 atau lebih baru.
+- Node.js 20 or newer
+- Git
+- A Gemini API key from Google AI Studio (sign in with Google, open the API keys menu, click **Create API key**, and copy the key)
+
+### 2. Clone and configure
 
 ```powershell
+git clone <HOLDMYCHAT_REPO_URL>
+cd holdmychat
 npm install
 copy .env.example .env
+```
+
+Open `.env` in a text editor and paste your key:
+
+```env
+GEMINI_API_KEY=your_api_key_here
+```
+
+### 3. Run the bot
+
+```powershell
 npm run dev
 ```
 
-Untuk build produksi TypeScript:
+For a production TypeScript build:
 
 ```powershell
 npm run build
 npm start
 ```
 
-Buka `http://127.0.0.1:3210` di browser, lalu pindai QR dari WhatsApp di HP lewat menu Perangkat Tertaut. Sesi login tersimpan lokal di folder `data`.
+Open `http://127.0.0.1:3210` in your browser. Click **sambungkan** (or **rescan** in Manage Accounts), then scan the QR code from WhatsApp on your phone under **Linked Devices**. Sessions stay local in `data`.
 
-Isi `GEMINI_API_KEY` di file `.env` lokal supaya bot bisa membalas. Setelah masuk dashboard, buka Kelola akun untuk mengganti nama pemilik sesuai nama kamu, lalu sesuaikan gaya ngetik dan zona waktu di menu Pengaturan. API key tidak pernah masuk dashboard, database, backup, atau GitHub.
+### 4. First-time setup inside the dashboard
 
-## Akses dari HP lewat Tailscale
+1. Open **Manage Accounts** and set your own owner name (plus label like Main or Second).
+2. Open **Settings > Perilaku balas** to choose your **Gaya ngetik bot** (`lu/gue`, `aku/kamu`, `formal`, or `custom`) and **Zona waktu** (`WIB`, `WITA`, `WIT`, or `auto`).
+3. Turn the bot switch on in the **Bot** tab when you are ready for it to reply.
+4. Set a PIN in **Settings > PIN dashboard** if you plan to access the dashboard from your phone over Tailscale.
 
-1. Pasang Tailscale di komputer dan HP dengan akun yang sama.
-2. Di dashboard bagian Pengaturan, pasang PIN dashboard terlebih dulu.
-3. Di file `.env`, ubah `HOST=127.0.0.1` menjadi `HOST=0.0.0.0`.
-4. Restart program.
-5. Dari HP, buka alamat Tailscale komputer di port 3210 (atau domain MagicDNS Tailscale), lalu masukkan PIN.
+## Features
 
-Cukup lewat jaringan pribadi Tailscale dan PIN, jangan buka port 3210 ke internet publik.
+- Multi-account isolation under `data/accounts/<id>/`, with a reply switch separate from the WhatsApp connection. Private chats still show up in the dashboard when the bot is off, while group messages can be ignored or logged only.
+- Three reply scope modes: `everyone`, `selected` (picked contacts and extra numbers), and `except`.
+- Writing style presets in Settings: casual (`lu/gue`), friendly (`aku/kamu`), formal/business (`saya/Anda`), or a custom prompt.
+- Configurable timezone (`WIB`, `WITA`, `WIT`, or automatic system timezone) so the bot knows the current date and time when asked.
+- Gemini prompts with five closeness levels per contact, notes, inside jokes, and relevant memories.
+- Quick owner status (`Status lu`) right in the Chat sidebar. Click the bar to open a popup, tap a preset to activate it immediately, or set a custom status with an optional expiry timer.
+- Message classifier separating casual chat, questions, invitations, sensitive topics, and spam. Invitations and sensitive topics are held according to your settings.
+- Burst message merging, randomized reply delays, configurable read receipts, and typing indicators. When bubble splitting is enabled, line breaks (`\n`) become separate bubbles and lines over 180 characters split by sentence (up to 4 bubbles).
+- Dashboard chat tools: reply/quote specific messages, emoji reactions, save incoming stickers into the bot collection, and trigger a brief online presence check that returns to offline right after.
+- Auto-stickers from your local collection (`[stiker:ID]`) with a 3-minute per-chat cooldown and automatic skip on short laughs (`wkwk`, `haha`, `ngakak`). For incoming stickers without text, the bot gives a brief reaction without describing the sticker image.
+- Per-account model weights and enabled toggles, with daily quotas synced globally across accounts because they share one API key.
+- Two-layer auto-learning: minor details save automatically, while personal details wait for approval in the dashboard.
+- Theme settings split cleanly into Mode (`light` or `dark`) and Palette (`WhatsApp`, `Midnight`, `Sakura`, `Ocean`) with compact hex color pickers, reset button, and auto-save.
+- Scheduled backups for settings, contacts, personas, and memories without storing API keys, WhatsApp sessions, or chat history.
 
-## Perintah admin
+## Mobile access over Tailscale
 
-Isi nomor admin di Pengaturan. Dari nomor itu, kirim perintah berikut ke nomor bot:
+1. Install Tailscale on both your computer and phone using the same account.
+2. Set a dashboard PIN in Settings first.
+3. Change `HOST=127.0.0.1` to `HOST=0.0.0.0` in `.env`.
+4. Restart the app.
+5. Open your computer's Tailscale address on port 3210 (or your MagicDNS domain) from your phone and enter the PIN.
 
-- `!status makan` buat mengganti status aktif
-- `!bot on` dan `!bot off` buat saklar bot
-- `!ringkasan` buat hitungan request hari ini
-- `!bantuan` buat daftar perintah
+Keep access private through Tailscale and a PIN. Do not expose port 3210 to the public internet.
 
-## Reset obrolan dan sesi WhatsApp
+## Admin commands
 
-- Untuk mengosongkan riwayat chat di dashboard agar konteks bot mulai dari nol tanpa menghapus chat di WhatsApp HP, buka obrolan, klik ikon titik tiga di kanan atas (atau info kontak), lalu pilih bersihkan obrolan.
-- Untuk memutus sesi WhatsApp dan pindai QR ulang, buka Kelola akun lalu klik pindai ulang di akun terkait.
+Set an admin phone number in Settings. From that number, send these commands to the bot's WhatsApp number:
 
-## Backup dan pindah perangkat
+- `!status eating` to update the active status
+- `!bot on` and `!bot off` to toggle replies
+- `!ringkasan` for today's request count
+- `!bantuan` to list available commands
 
-Backup otomatis jalan sesuai jadwal di Pengaturan dan tersimpan di `data/backups`. Backup bisa diunduh dan dipulihkan dari dashboard, berisi pengaturan, kontak, persona, inside joke, ingatan, usulan ingatan, dan contoh simulator.
+## Clearing chat context and WhatsApp sessions
 
-API key, sesi WhatsApp, dan isi chat tidak ikut masuk backup. Kalau pindah perangkat, salin folder `data` dan file `.env`, atau pulihkan backup lalu pindai QR dan isi ulang API key.
+- To clear a chat's dashboard history so the bot starts fresh without deleting messages on your phone, open the chat, tap the three-dot menu in the top right (or Contact Info), and choose clear chat.
+- To disconnect a WhatsApp session and scan a new QR code, open Manage Accounts and click rescan on that account.
 
-## Tes lokal
+## Backups and moving machines
+
+Automatic backups follow the schedule in Settings and live in `data/backups`. You can download or restore them from the dashboard. Backups include settings, contacts, personas, inside jokes, memories, pending memory proposals, and simulator examples.
+
+API keys, WhatsApp sessions, and chat messages are excluded from backups. When moving to another machine, copy both `data` and `.env`, or restore a backup and re-scan the QR code with your API key configured.
+
+## Local tests
 
 ```powershell
 npm run build
 npm test
 ```
 
-Tes memakai model mock dan pengirim mock, jadi tidak butuh API key asli dan tidak mengirim WhatsApp sungguhan.
+Tests run against a mock model and mock sender, so they require no API key and send no real WhatsApp messages.
 
-## Privasi data
+## Clean uninstall
 
-Folder `data`, file `.env`, sesi WhatsApp, isi chat, nomor kontak, dan ingatan pribadi tidak masuk GitHub. Repositori hanya menyimpan kode sumber, contoh konfigurasi kosong, dan dokumentasi ini.
+1. Stop the running process with `Ctrl+C` (or stop and delete your Task Scheduler entry if you created one).
+2. On your phone, open WhatsApp > **Linked Devices** and log out of the HoldMyChat session.
+3. Delete the project folder along with its local `data`, `.env`, and `node_modules` directories:
+
+```powershell
+cd ..
+Remove-Item -Recurse -Force holdmychat
+```
+
+4. Optionally revoke your Gemini API key in Google AI Studio if you no longer use it.
+
+## Privacy
+
+The `data` directory, `.env` file, WhatsApp sessions, chat messages, contact numbers, and private memories are excluded from GitHub. The repository only contains source code, an empty env template, and documentation.
