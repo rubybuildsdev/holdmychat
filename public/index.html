@@ -18,20 +18,14 @@
     <div class="top-actions">
       <span id="botBadge" class="badge off">bot mati</span>
       <button id="logoutButton" type="button" class="ghost hidden">keluar</button>
-      <button id="drawerButton" type="button" class="ghost drawer-only">panel</button>
     </div>
   </header>
 
   <main class="layout">
     <nav class="rail" aria-label="Kategori">
-      <p class="rail-label">Menu</p>
       <button type="button" class="rail-btn active" data-rail="chat"><span class="rail-mark">&#9684;</span><span class="rail-text">Chat</span></button>
-      <button type="button" class="rail-btn" data-rail="kontrol"><span class="rail-mark">&#9673;</span><span class="rail-text">Kontrol</span></button>
+      <button type="button" class="rail-btn" data-rail="kontrol"><span class="rail-mark">&#9673;</span><span class="rail-text">Bot</span></button>
       <button type="button" class="rail-btn" data-rail="kontak"><span class="rail-mark">&#9786;</span><span class="rail-text">Kontak</span></button>
-      <p class="rail-label">Alat</p>
-      <button type="button" class="rail-btn" data-rail="simulator"><span class="rail-mark">&#9655;</span><span class="rail-text">Simulator</span></button>
-      <button type="button" class="rail-btn" data-rail="pengaturan"><span class="rail-mark">&#9881;</span><span class="rail-text">Pengaturan</span></button>
-      <p class="rail-foot">bot memperkenalkan diri sebagai bot Ruby, ajakan selalu menunggu lu</p>
     </nav>
 
     <section class="panel chats-panel" aria-label="Daftar chat">
@@ -39,6 +33,7 @@
         <h2>Chat</h2>
         <span id="chatCount" class="muted">0 chat</span>
       </div>
+      <div id="draftBanner"></div>
       <div class="search-row">
         <input id="chatSearch" type="search" placeholder="cari nama atau isi chat" autocomplete="off">
       </div>
@@ -57,26 +52,32 @@
           <h2 id="activeChatName">Kotak masuk</h2>
           <p id="activeChatMeta" class="muted">pilih chat di kiri</p>
         </div>
-        <button id="openContactButton" type="button" class="ghost hidden">kontak</button>
+        <button id="convMenuButton" type="button" class="ghost icon-btn hidden" aria-label="Menu obrolan"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg></button>
       </div>
+      <div id="convSearch" class="conv-search hidden">
+        <input id="convSearchInput" type="search" placeholder="cari pesan di obrolan ini">
+        <span id="convSearchCount" class="muted"></span>
+        <button id="convSearchPrev" type="button" class="ghost icon-btn" aria-label="Hasil sebelumnya">&#8593;</button>
+        <button id="convSearchNext" type="button" class="ghost icon-btn" aria-label="Hasil berikutnya">&#8595;</button>
+        <button id="convSearchClose" type="button" class="ghost icon-btn" aria-label="Tutup pencarian">&#10005;</button>
+      </div>
+      <div id="selectBar" class="select-bar hidden">
+        <span id="selectCount">0 dipilih</span>
+        <button id="selectCopy" type="button">salin teks</button>
+        <button id="selectDelete" type="button" class="danger">hapus dari dashboard</button>
+        <button id="selectCancel" type="button">batal</button>
+      </div>
+      <div id="convPanel" class="conv-panel hidden"></div>
       <div id="messageList" class="message-list">
         <p class="empty">chat pribadi yang masuk bakal tampil di sini</p>
       </div>
     </section>
 
     <aside id="rightPanel" class="panel right-panel" aria-label="Panel kanan">
-      <nav class="tabs" role="tablist">
-        <button type="button" class="tab active" data-tab="kontrol">Kontrol</button>
-        <button type="button" class="tab" data-tab="kontak">Kontak</button>
-        <button type="button" class="tab" data-tab="simulator">Simulator</button>
-        <button type="button" class="tab" data-tab="pengaturan">Pengaturan</button>
-        <button type="button" id="drawerClose" class="tab drawer-only" aria-label="Tutup panel">&#10005;</button>
-      </nav>
       <div class="tab-body">
         <section id="pane-kontrol" class="pane active"></section>
         <section id="pane-kontak" class="pane"></section>
-        <section id="pane-simulator" class="pane"></section>
-        <section id="pane-pengaturan" class="pane"></section>
+        <section id="pane-lanjutan" class="pane"></section>
       </div>
     </aside>
   </main>
@@ -85,10 +86,8 @@
 
   <nav class="bottom-nav" aria-label="Navigasi">
     <button type="button" class="active" data-nav="chat">Chat</button>
-    <button type="button" data-nav="kontrol">Kontrol</button>
+    <button type="button" data-nav="kontrol">Bot</button>
     <button type="button" data-nav="kontak">Kontak</button>
-    <button type="button" data-nav="simulator">Simulator</button>
-    <button type="button" data-nav="pengaturan">Atur</button>
   </nav>
 
   <div id="pinOverlay" class="pin-overlay hidden">
