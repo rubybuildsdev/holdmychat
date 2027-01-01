@@ -15,13 +15,14 @@ const DEFAULT_SETTINGS = {
   replyScope: "everyone",
   replyAllowedContactIds: [],
   replyAllowedPhones: [],
+  replyExcludedContactIds: [],
+  replyExcludedPhones: [],
   replyDelayMinMs: 3000,
   replyDelayMaxMs: 9000,
   mergeWindowMs: 4000,
   readReceipts: true,
   typingIndicator: true,
   splitBubbles: true,
-  manualPauseMinutes: 30,
   holdBehavior: "silent",
   groupMode: "ignore",
   adminPhone: "",
@@ -34,7 +35,7 @@ const DEFAULT_SETTINGS = {
   backupEnabled: true,
   backupIntervalHours: 24,
   backupKeep: 7,
-  theme: { preset: "wa-light", mode: "light", accent: "#00a884", chatBg: "#efeae2", design: "streak-wa" }
+  theme: { preset: "whatsapp", mode: "light", accent: "", chatBg: "", design: "streak-wa" }
 };
 
 let S = {
@@ -157,9 +158,6 @@ function contactById(id) {
   return S.contacts.find((item) => String(item.id) === String(id)) || null;
 }
 
-function isContactPaused(contact) {
-  return Boolean(contact && settings().manualPauseMinutes > 0 && Number(contact.pauseUntil || 0) > Date.now());
-}
 
 function normalizePhoneJs(value) {
   const digits = String(value || "").replace(/\D/g, "");
@@ -195,27 +193,40 @@ function targetJidForContact(contact) {
 
 function isChatAllowedByScope(chat, contact) {
   const current = settings();
-  if (current.replyScope !== "selected") return true;
-  if (contact && current.replyAllowedContactIds.includes(contact.id)) return true;
+  if (current.replyScope === "everyone") return true;
   const phones = [
     contact ? contact.phone : "",
     chat && chat.jid && chat.jid.endsWith("@s.whatsapp.net") ? chat.jid.split("@")[0] : "",
     chat && chat.altJid && chat.altJid.endsWith("@s.whatsapp.net") ? chat.altJid.split("@")[0] : ""
   ].map(normalizePhoneJs).filter(Boolean);
   if (current.adminPhone && phones.includes(normalizePhoneJs(current.adminPhone))) return true;
+  if (current.replyScope === "except") {
+    if (contact && current.replyExcludedContactIds.includes(contact.id)) return false;
+    return !phones.some((phone) => current.replyExcludedPhones.includes(phone));
+  }
+  if (contact && current.replyAllowedContactIds.includes(contact.id)) return true;
   return phones.some((phone) => current.replyAllowedPhones.includes(phone));
 }
 
 async function syncAllowedListWithMode(contactId, mode) {
   const current = settings();
-  const inList = current.replyAllowedContactIds.includes(contactId);
-  if ((mode === "off" || mode === "block") && inList) {
+  const inAllowed = current.replyAllowedContactIds.includes(contactId);
+  const inExcluded = current.replyExcludedContactIds.includes(contactId);
+  if ((mode === "off" || mode === "block") && inAllowed) {
     const nextIds = current.replyAllowedContactIds.filter((item) => item !== contactId);
     const data = await api("PUT", "/api/settings", { ...current, replyAllowedContactIds: nextIds });
     applyState(data, ["kontrolTop"]);
-  } else if (mode === "auto" && current.replyScope === "selected" && !inList) {
+  } else if (mode === "auto" && current.replyScope === "selected" && !inAllowed) {
     const nextIds = [...current.replyAllowedContactIds, contactId];
     const data = await api("PUT", "/api/settings", { ...current, replyAllowedContactIds: nextIds });
+    applyState(data, ["kontrolTop"]);
+  } else if ((mode === "off" || mode === "block") && current.replyScope === "except" && !inExcluded) {
+    const nextIds = [...current.replyExcludedContactIds, contactId];
+    const data = await api("PUT", "/api/settings", { ...current, replyExcludedContactIds: nextIds });
+    applyState(data, ["kontrolTop"]);
+  } else if (mode === "auto" && current.replyScope === "except" && inExcluded) {
+    const nextIds = current.replyExcludedContactIds.filter((item) => item !== contactId);
+    const data = await api("PUT", "/api/settings", { ...current, replyExcludedContactIds: nextIds });
     applyState(data, ["kontrolTop"]);
   }
 }
@@ -270,15 +281,25 @@ function settings() {
   merged.theme = savedTheme.design === "streak-wa" ? { ...DEFAULT_SETTINGS.theme, ...savedTheme } : { ...DEFAULT_SETTINGS.theme };
   if (!Array.isArray(merged.models)) merged.models = [];
   if (!Array.isArray(merged.quotaWarnPercents) || !merged.quotaWarnPercents.length) merged.quotaWarnPercents = [20, 5];
-  merged.replyScope = merged.replyScope === "selected" ? "selected" : "everyone";
+  merged.replyScope = merged.replyScope === "selected" ? "selected" : merged.replyScope === "except" ? "except" : "everyone";
   if (!Array.isArray(merged.replyAllowedContactIds)) merged.replyAllowedContactIds = [];
   if (!Array.isArray(merged.replyAllowedPhones)) merged.replyAllowedPhones = [];
+  if (!Array.isArray(merged.replyExcludedContactIds)) merged.replyExcludedContactIds = [];
+  if (!Array.isArray(merged.replyExcludedPhones)) merged.replyExcludedPhones = [];
   return merged;
+}
+
+const THEME_PRESET_LABELS = { whatsapp: "WhatsApp", midnight: "Midnight", sakura: "Sakura", ocean: "Ocean" };
+
+function normalizeThemePreset(preset) {
+  const raw = String(preset || "").trim().toLowerCase();
+  if (raw === "midnight" || raw === "sakura" || raw === "ocean" || raw === "whatsapp") return raw;
+  return "whatsapp";
 }
 
 function applyTheme(theme) {
   const safe = { ...DEFAULT_SETTINGS.theme, ...(theme || {}) };
-  document.body.dataset.preset = safe.preset || "wa-light";
+  document.body.dataset.preset = normalizeThemePreset(safe.preset);
   document.body.dataset.mode = safe.mode === "dark" ? "dark" : "light";
   if (/^#[0-9a-f]{6}$/i.test(safe.accent || "")) {
     document.body.style.setProperty("--accent", safe.accent);
@@ -292,6 +313,42 @@ function applyTheme(theme) {
   } else {
     document.body.style.removeProperty("--chat-bg");
   }
+}
+
+function syncThemeControlsFromComputed() {
+  const computed = getComputedStyle(document.body);
+  const accent = computed.getPropertyValue("--accent").trim();
+  const chatBg = computed.getPropertyValue("--chat-bg").trim();
+  const accentInput = el("setThemeAccent");
+  const chatBgInput = el("setThemeChatBg");
+  const accentHex = el("setThemeAccentHex");
+  const chatBgHex = el("setThemeChatBgHex");
+  if (accentInput && /^#[0-9a-f]{6}$/i.test(accent)) {
+    accentInput.value = accent;
+    if (accentHex) accentHex.textContent = accent.toUpperCase();
+  }
+  if (chatBgInput && /^#[0-9a-f]{6}$/i.test(chatBg)) {
+    chatBgInput.value = chatBg;
+    if (chatBgHex) chatBgHex.textContent = chatBg.toUpperCase();
+  }
+}
+
+async function saveThemePatch(nextTheme) {
+  const normalized = {
+    preset: normalizeThemePreset(nextTheme.preset),
+    mode: nextTheme.mode === "dark" ? "dark" : "light",
+    accent: /^#[0-9a-f]{6}$/i.test(nextTheme.accent || "") ? nextTheme.accent : "",
+    chatBg: /^#[0-9a-f]{6}$/i.test(nextTheme.chatBg || "") ? nextTheme.chatBg : "",
+    design: "streak-wa"
+  };
+  applyTheme(normalized);
+  const preview = el("themeFoldPreview");
+  if (preview) {
+    preview.textContent = `${THEME_PRESET_LABELS[normalized.preset] || "WhatsApp"} · ${normalized.mode === "dark" ? "gelap" : "terang"}`;
+  }
+  if (S.settings) S.settings = { ...S.settings, theme: normalized };
+  await api("POST", "/api/settings", { settings: { ...settings(), theme: normalized } });
+  toast("tema disimpan");
 }
 
 function focusInside(id) {
@@ -432,12 +489,81 @@ function renderTickHtml(status) {
   return `<span class="tick sent" title="terkirim">&#10003;</span>`;
 }
 
+const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+
+function renderReplyPreview() {
+  const bar = el("replyPreview");
+  if (!bar) return;
+  const target = ui.replyTarget;
+  if (!target || target.chatJid !== ui.activeJid) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  const chat = S.chats.find((item) => item.jid === ui.activeJid);
+  const label = target.fromMe ? (target.senderName || "kamu") : (target.senderName || (chat ? chatDisplayName(chat) : "kontak"));
+  bar.classList.remove("hidden");
+  bar.innerHTML = `<div class="reply-preview-text"><strong>membalas ${esc(label)}</strong><span>${esc(target.text || "")}</span></div><button type="button" class="ghost icon-btn" data-reply-cancel="1" aria-label="Batal balas">&#10005;</button>`;
+}
+
+function setReplyTarget(message) {
+  ui.replyTarget = message || null;
+  renderReplyPreview();
+  if (message && el("chatComposerInput")) el("chatComposerInput").focus();
+}
+
+function renderReactionsHtml(message) {
+  const map = message && message.reactions && typeof message.reactions === "object" ? message.reactions : {};
+  const entries = Object.entries(map).filter(([, emoji]) => Boolean(emoji));
+  if (!entries.length) return "";
+  const counts = new Map();
+  const mineSet = new Set();
+  for (const [reactor, emoji] of entries) {
+    counts.set(emoji, (counts.get(emoji) || 0) + 1);
+    if (reactor === "me") mineSet.add(emoji);
+  }
+  return `<div class="bubble-reactions">${[...counts.entries()].map(([emoji, count]) => `<button type="button" class="react-chip ${mineSet.has(emoji) ? "mine" : ""}" data-react-toggle="${esc(emoji)}" data-wa-id="${esc(message.waId)}">${esc(emoji)}${count > 1 ? ` <span>${count}</span>` : ""}</button>`).join("")}</div>`;
+}
+
+async function sendReactionFor(waId, emoji) {
+  if (!ui.activeJid || !waId) return;
+  const target = ui.messages.find((item) => item.waId === waId);
+  const prev = target && target.reactions ? { ...target.reactions } : {};
+  const currentMine = target && target.reactions ? target.reactions.me || "" : "";
+  const nextEmoji = emoji && emoji === currentMine ? "" : emoji;
+  if (target) {
+    const nextMap = { ...(target.reactions || {}) };
+    if (nextEmoji) nextMap.me = nextEmoji;
+    else delete nextMap.me;
+    target.reactions = nextMap;
+    ui.reactPickerWaId = null;
+    renderMessages(true);
+  }
+  try {
+    await api("POST", "/api/messages/react", { jid: ui.activeJid, waId, emoji: nextEmoji });
+  } catch (error) {
+    if (target) {
+      target.reactions = prev;
+      renderMessages(true);
+    }
+    toast(error.message || "gagal kirim reaksi");
+  }
+}
+
 async function loadMessages(jid) {
   if (!jid) {
     ui.messages = [];
+    ui.replyTarget = null;
+    ui.reactPickerWaId = null;
+    renderReplyPreview();
     renderMessages();
     return;
   }
+  if (ui.replyTarget && ui.replyTarget.chatJid !== jid) {
+    ui.replyTarget = null;
+    renderReplyPreview();
+  }
+  ui.reactPickerWaId = null;
   try {
     const data = await api("GET", "/api/messages?jid=" + encodeURIComponent(jid));
     if (ui.activeJid !== jid) return;
@@ -454,6 +580,10 @@ function renderAll(force) {
   renderAccounts();
   renderConnection();
   renderChats();
+  const statusModal = el("statusModal");
+  if (statusModal && !statusModal.classList.contains("hidden") && !focusInside("statusModalBody")) {
+    renderStatusModal();
+  }
   renderConversationHead();
   renderKontrol(force);
   renderKontak(force);
@@ -660,16 +790,23 @@ function renderChats() {
   if (statusBar) {
     const current = settings();
     const allowedCount = current.replyAllowedContactIds.length + current.replyAllowedPhones.length;
-    const pausedCount = S.contacts.filter((item) => isContactPaused(item)).length;
-    const metaParts = [
-      current.replyScope === "selected" ? "hanya terpilih (" + allowedCount + ")" : "semua orang",
-      current.manualPauseMinutes > 0 ? "jeda " + current.manualPauseMinutes + " mnt" : "jeda mati"
-    ];
-    if (pausedCount > 0) metaParts.push(pausedCount + " jeda aktif");
+    const excludedCount = current.replyExcludedContactIds.length + current.replyExcludedPhones.length;
+    const scopeLabel = current.replyScope === "selected"
+      ? "hanya terpilih (" + allowedCount + ")"
+      : current.replyScope === "except"
+        ? "kecuali (" + excludedCount + ")"
+        : "semua orang";
     const statusClass = S.botEnabled ? "is-on" : "is-off";
     const statusTitle = S.botEnabled ? "bot nyala" : "bot mati";
     const statusHint = S.botEnabled ? "balas otomatis aktif" : "tidak membalas";
-    statusBar.innerHTML = `<button type="button" class="chat-status-btn ${statusClass}" data-action="open-bot"><span class="chat-status-body"><span class="chat-status-head"><span class="chat-status-dot" aria-hidden="true"></span><strong class="chat-status-title">${statusTitle}</strong><span class="chat-status-hint">${statusHint}</span></span><span class="chat-status-meta">${esc(metaParts.join(" · "))}</span></span><span class="chat-status-arrow">&#8250;</span></button>`;
+    statusBar.innerHTML = `<button type="button" class="chat-status-btn ${statusClass}" data-action="open-bot"><span class="chat-status-body"><span class="chat-status-head"><span class="chat-status-dot" aria-hidden="true"></span><strong class="chat-status-title">${statusTitle}</strong><span class="chat-status-hint">${statusHint}</span></span><span class="chat-status-meta">${esc(scopeLabel)}</span></span><span class="chat-status-arrow">&#8250;</span></button>`;
+  }
+  const statusQuick = el("statusQuickBar");
+  if (statusQuick) {
+    const st = S.rubyStatus || { status: "", expiresAt: null };
+    const hasStatus = Boolean(st.status);
+    const expiryText = hasStatus ? (st.expiresAt ? "sampai " + fmtTime(st.expiresAt) : "aktif") : "ubah";
+    statusQuick.innerHTML = `<button type="button" class="status-quick-btn ${hasStatus ? "has-status" : ""}" data-action="status-modal-open"><span class="status-quick-body"><span class="status-quick-label">status lu</span><span class="status-quick-val">${hasStatus ? esc(st.status) : "kosong, ketuk buat atur"}</span></span><span class="status-quick-meta">${esc(expiryText)} &#8250;</span></button>`;
   }
   const query = ui.search.trim().toLowerCase();
   const archivedCount = S.chats.filter((chat) => chat.archived).length;
@@ -692,7 +829,7 @@ function renderChats() {
         <span class="chat-main">
           <span class="chat-name-row">
             <span class="chat-name">${esc(name)}</span>
-            ${contact && contact.mode !== "auto" && contact.mode !== "draft" ? `<span class="chip ${contact.mode === "block" ? "danger-chip" : "warn"}">${esc(MODE_LABELS[contact.mode] || contact.mode)}</span>` : (settings().replyScope === "selected" && !isChatAllowedByScope(chat, contact) ? `<span class="chip">tidak dipilih</span>` : (isContactPaused(contact) ? `<span class="chip warn">jeda</span>` : ""))}
+            ${contact && contact.mode !== "auto" && contact.mode !== "draft" ? `<span class="chip ${contact.mode === "block" ? "danger-chip" : "warn"}">${esc(MODE_LABELS[contact.mode] || contact.mode)}</span>` : (settings().replyScope === "selected" && !isChatAllowedByScope(chat, contact) ? `<span class="chip">tidak dipilih</span>` : (settings().replyScope === "except" && !isChatAllowedByScope(chat, contact) ? `<span class="chip warn">dikecualikan</span>` : ""))}
           </span>
           <span class="chat-preview">${esc(chat.lastMessage || "")}</span>
         </span>
@@ -853,17 +990,38 @@ function renderMessages(preserveScroll = false) {
       }
     }
     const mediaOnly = Boolean(message.mediaUrl) && !displayText && !message.viewOnce;
+    const quoteHtml = (message.quotedText || message.quotedWaId)
+      ? `<button type="button" class="bubble-quote" data-quote-jump="${esc(message.quotedWaId)}"><strong>${esc(message.quotedSender || "pesan")}</strong><span>${esc(message.quotedText || "pesan dikutip")}</span></button>`
+      : "";
+    const reactionsHtml = renderReactionsHtml(message);
+    const pickerOpen = ui.reactPickerWaId === message.waId;
+    const actionsHtml = !ui.selectMode
+      ? `<div class="bubble-actions">
+          <button type="button" class="bubble-act-btn" data-reply-id="${esc(message.id)}">balas</button>
+          <button type="button" class="bubble-act-btn" data-react-open="${esc(message.waId)}">reaksi</button>
+          ${isSticker ? `<button type="button" class="bubble-act-btn" data-save-sticker="${esc(message.mediaUrl)}">simpan stiker</button>` : ""}
+        </div>`
+      : "";
+    const pickerHtml = pickerOpen
+      ? `<div class="react-picker">${QUICK_REACTIONS.map((emoji) => `<button type="button" data-react-pick="${esc(emoji)}" data-wa-id="${esc(message.waId)}">${esc(emoji)}</button>`).join("")}</div>`
+      : "";
     return divider + `
-      <div class="bubble ${message.fromMe ? "me" : ""} ${mediaOnly ? "media-only" : ""} ${message.viewOnce ? "has-view-once" : ""} ${message.deletedBySender ? "deleted-remote" : ""} ${ui.selectMode ? "selectable" : ""} ${ui.selectedMessages.has(message.id) ? "selected" : ""} ${hit ? "search-hit" : ""}" data-message-id="${esc(message.id)}">
-        ${ui.selectMode ? `<span class="select-dot">${ui.selectedMessages.has(message.id) ? "&#10003;" : ""}</span>` : ""}
-        ${!message.fromMe && message.senderName ? `<span class="sender">${esc(message.senderName)}</span>` : ""}
-        ${message.deletedBySender ? `<span class="bubble-deleted-note"><span class="bubble-deleted-icon">${MENU_ICONS.trash}</span>dihapus di WhatsApp</span>` : ""}
-        ${renderMessageMedia(message, isSticker)}
-        ${displayText ? `<span class="bubble-text">${esc(displayText)}</span>` : ""}
-        <span class="bubble-meta">
-          ${isAdminMsg ? `<span class="bubble-admin-tag">admin</span>` : ""}
-          <time>${esc(fmtTime(message.createdAt))}${message.fromMe ? ` ${renderTickHtml(message.receiptStatus)}` : ""}</time>
-        </span>
+      <div class="bubble-wrap ${message.fromMe ? "me" : ""} ${pickerOpen ? "picker-open" : ""}">
+        <div class="bubble ${message.fromMe ? "me" : ""} ${mediaOnly ? "media-only" : ""} ${message.viewOnce ? "has-view-once" : ""} ${message.deletedBySender ? "deleted-remote" : ""} ${ui.selectMode ? "selectable" : ""} ${ui.selectedMessages.has(message.id) ? "selected" : ""} ${hit ? "search-hit" : ""}" data-message-id="${esc(message.id)}" data-wa-id="${esc(message.waId)}">
+          ${ui.selectMode ? `<span class="select-dot">${ui.selectedMessages.has(message.id) ? "&#10003;" : ""}</span>` : ""}
+          ${!message.fromMe && message.senderName ? `<span class="sender">${esc(message.senderName)}</span>` : ""}
+          ${quoteHtml}
+          ${message.deletedBySender ? `<span class="bubble-deleted-note"><span class="bubble-deleted-icon">${MENU_ICONS.trash}</span>dihapus di WhatsApp</span>` : ""}
+          ${renderMessageMedia(message, isSticker)}
+          ${displayText ? `<span class="bubble-text">${esc(displayText)}</span>` : ""}
+          <span class="bubble-meta">
+            ${isAdminMsg ? `<span class="bubble-admin-tag">admin</span>` : ""}
+            <time>${esc(fmtTime(message.createdAt))}${message.fromMe ? ` ${renderTickHtml(message.receiptStatus)}` : ""}</time>
+          </span>
+        </div>
+        ${reactionsHtml}
+        ${actionsHtml}
+        ${pickerHtml}
       </div>`;
   }).join("");
   if (preserveScroll || ui.selectMode) box.scrollTop = prevScroll;
@@ -948,11 +1106,63 @@ function renderKontrol(force) {
     <div id="kontrolHead"></div>
     <div id="kontrolTop" data-guard="kontrolTop"></div>
     <div id="usageBox"></div>
+    <div id="stickersBox"></div>
     <div id="logsBox"></div>`);
   renderKontrolHead();
   if (!guardBlocked("kontrolTop", force)) renderKontrolTop();
   renderUsage();
+  renderStickers();
   renderLogs();
+}
+
+let stickerCache = null;
+let stickerLoading = false;
+
+async function loadStickers(forceReload) {
+  if (stickerLoading) return;
+  if (stickerCache !== null && !forceReload) return;
+  stickerLoading = true;
+  try {
+    const data = await api("GET", "/api/stickers");
+    stickerCache = Array.isArray(data.stickers) ? data.stickers : [];
+  } catch {
+    stickerCache = [];
+  } finally {
+    stickerLoading = false;
+    renderStickers();
+  }
+}
+
+function renderStickers() {
+  const box = el("stickersBox");
+  if (!box) return;
+  if (stickerCache === null) {
+    void loadStickers(false);
+    box.innerHTML = `<div class="block"><div class="block-head"><h3>Koleksi stiker bot</h3></div><p class="muted">memuat koleksi...</p></div>`;
+    return;
+  }
+  const itemsHtml = stickerCache.length
+    ? `<div class="sticker-grid">${stickerCache.map((item) => `
+        <div class="sticker-item">
+          <img src="${esc(item.url)}" alt="${esc(item.tag)}" loading="lazy">
+          <span class="sticker-tag">${esc(item.tag)}</span>
+          <button type="button" class="sticker-del" data-sticker-del="${esc(item.id)}" aria-label="Hapus stiker">&#10005;</button>
+        </div>`).join("")}</div>`
+    : `<p class="muted">belum ada stiker. klik <b>simpan stiker</b> di bubble stiker masuk atau upload file .webp di bawah</p>`;
+  box.innerHTML = `
+    <div class="block">
+      <div class="block-head">
+        <h3>Koleksi stiker bot</h3>
+        <span class="muted">${stickerCache.length} stiker</span>
+      </div>
+      <p class="muted">bot boleh otomatis kirim salah satu stiker ini kalau momennya cocok sesuai label</p>
+      ${itemsHtml}
+      <form id="stickerUploadForm" class="sticker-upload-form">
+        <input id="stickerTagInput" type="text" placeholder="label, mis: ketawa, santai" maxlength="60" required>
+        <input id="stickerFileInput" type="file" accept="image/webp" required>
+        <button type="submit" class="primary small">upload .webp</button>
+      </form>
+    </div>`;
 }
 
 function pageHead(label, title, sub) {
@@ -963,9 +1173,8 @@ function renderKontrolHead() {
   const title = S.botEnabled ? `bot lagi <span>jaga</span>` : `bot lagi <span>mati</span>`;
   const sub = S.botEnabled ? "balasan langsung dikirim sesuai aturan aktif" : "nyalakan bot buat mulai balas otomatis";
   const current = settings();
-  const today = (S.usage && S.usage.today) || {};
   const allowedCount = current.replyAllowedContactIds.length + current.replyAllowedPhones.length;
-  const pausedCount = S.contacts.filter((item) => isContactPaused(item)).length;
+  const excludedCount = current.replyExcludedContactIds.length + current.replyExcludedPhones.length;
   const card = `
     <div class="block status-card">
       <div class="block-head">
@@ -979,15 +1188,7 @@ function renderKontrolHead() {
         </div>
         <div class="status-tile">
           <span>Target balas</span>
-          <strong>${current.replyScope === "selected" ? "hanya terpilih (" + allowedCount + ")" : "semua orang"}</strong>
-        </div>
-        <div class="status-tile ${pausedCount > 0 ? "warn" : (current.manualPauseMinutes === 0 ? "accent" : "")}">
-          <span>Jeda balas manual</span>
-          <strong>${current.manualPauseMinutes > 0 ? current.manualPauseMinutes + " menit" + (pausedCount > 0 ? " (" + pausedCount + " aktif)" : "") : "mati (0 menit)"}</strong>
-        </div>
-        <div class="status-tile">
-          <span>Batas hari ini</span>
-          <strong>${esc(today.friend ?? 0)}/${esc(current.limits.friendDaily)} teman · maks ${esc(current.limits.perContactDaily)}/kontak</strong>
+          <strong>${current.replyScope === "selected" ? "hanya terpilih (" + allowedCount + ")" : current.replyScope === "except" ? "kecuali (" + excludedCount + ")" : "semua orang"}</strong>
         </div>
       </div>
     </div>`;
@@ -996,7 +1197,11 @@ function renderKontrolHead() {
 
 function renderKontrolTop() {
   const current = settings();
-  const status = S.rubyStatus || { status: "", expiresAt: null };
+  const scopeHint = current.replyScope === "selected"
+    ? "cuma kontak atau nomor di bawah ini yang bakal dibalas bot"
+    : current.replyScope === "except"
+      ? "semua chat pribadi dibalas bot kecuali kontak atau nomor di bawah ini"
+      : "semua chat pribadi yang masuk bisa dibalas bot";
   el("kontrolTop").innerHTML = `
     <div class="block">
       <label class="switch-row">
@@ -1009,11 +1214,12 @@ function renderKontrolTop() {
       </label>
       <div class="field">
         <span class="field-label">Siapa yang dibalas</span>
-        ${segmented("reply-scope", current.replyScope === "selected" ? "selected" : "everyone", [
+        ${segmented("reply-scope", current.replyScope, [
           { value: "everyone", label: "semua orang" },
-          { value: "selected", label: "hanya terpilih" }
+          { value: "selected", label: "hanya terpilih" },
+          { value: "except", label: "kecuali" }
         ])}
-        <span class="hint">${current.replyScope === "selected" ? "cuma kontak atau nomor di bawah ini yang bakal dibalas bot" : "semua chat pribadi yang masuk bisa dibalas bot"}</span>
+        <span class="hint">${scopeHint}</span>
       </div>
       ${current.replyScope === "selected" ? `
       <div class="field">
@@ -1039,46 +1245,97 @@ function renderKontrolTop() {
           <button type="button" data-action="allowed-phone-add">tambah</button>
         </div>
       </div>` : ""}
-    </div>
-    <div class="block">
-      <div class="block-head"><h3>Status lu</h3></div>
-      <p class="muted">${status.status ? "aktif: " + esc(status.status) + (status.expiresAt ? ", sampai " + esc(fmtTime(status.expiresAt)) : ", sampai diganti") : "status kosong, bot jawab biasa"}</p>
-      <input id="statusInput" type="text" maxlength="80" placeholder="misal lagi makan" value="${esc(status.status || "")}">
-      ${pillField("statusMinutes", "Berlaku", "", [
-        { value: "", label: "sampai diganti" },
-        { value: "15", label: "15 menit" },
-        { value: "30", label: "30 menit" },
-        { value: "60", label: "1 jam" },
-        { value: "180", label: "3 jam" }
-      ])}
-      <div class="row">
-        <button type="button" class="primary" data-action="status-save">pakai status ini</button>
-        <button type="button" data-action="status-clear">kosongkan</button>
+      ${current.replyScope === "except" ? `
+      <div class="field">
+        <span class="field-label">Kontak dikecualikan</span>
+        <div class="preset-list">
+          ${S.contacts.map((contact) => {
+            const excluded = current.replyExcludedContactIds.includes(contact.id);
+            return `<span class="preset-chip ${excluded ? "active" : ""}"><button type="button" data-action="excluded-contact-toggle" data-id="${esc(contact.id)}">${esc(contact.name)}</button></span>`;
+          }).join("") || `<span class="muted">belum ada kontak tersimpan</span>`}
+        </div>
       </div>
       <div class="field">
-        <span class="field-label">Preset cepat</span>
+        <span class="field-label">Nomor dikecualikan</span>
         <div class="preset-list">
-          ${S.presets.map((preset) => `
-            <span class="preset-chip ${preset === status.status ? "active" : ""}">
-              <button type="button" data-action="preset-use" data-value="${esc(preset)}">${esc(preset)}</button>
-            </span>`).join("") || `<span class="muted">belum ada preset</span>`}
+          ${current.replyExcludedPhones.map((phone) => `
+            <span class="preset-chip active">
+              <button type="button">+${esc(phone)}</button>
+              <button type="button" class="preset-del" data-action="excluded-phone-del" data-value="${esc(phone)}" aria-label="Hapus nomor">&#10005;</button>
+            </span>`).join("") || `<span class="muted">belum ada nomor dikecualikan</span>`}
         </div>
-        <details class="fold-inline">
-          <summary>edit preset</summary>
-          <div class="preset-list">
-            ${S.presets.map((preset) => `
-              <span class="preset-chip">
-                <button type="button" data-action="preset-use" data-value="${esc(preset)}">${esc(preset)}</button>
-                <button type="button" class="preset-del" data-action="preset-del" data-value="${esc(preset)}" aria-label="Hapus preset">&#10005;</button>
-              </span>`).join("")}
-          </div>
-          <div class="row">
-            <input id="presetInput" type="text" maxlength="40" placeholder="preset baru, misal kuliah">
-            <button type="button" data-action="preset-add">tambah</button>
-          </div>
-        </details>
-      </div>
+        <div class="row">
+          <input id="excludedPhoneInput" type="tel" maxlength="20" placeholder="contoh: 081234567890">
+          <button type="button" data-action="excluded-phone-add">tambah</button>
+        </div>
+      </div>` : ""}
     </div>`;
+}
+
+function renderStatusModal() {
+  const body = el("statusModalBody");
+  if (!body) return;
+  const status = S.rubyStatus || { status: "", expiresAt: null };
+  const currentMinutes = el("statusMinutes") ? el("statusMinutes").value : "";
+  body.innerHTML = `
+    <p class="status-modal-current">${status.status ? "aktif: <strong>" + esc(status.status) + "</strong>" + (status.expiresAt ? " · sampai " + esc(fmtTime(status.expiresAt)) : " · sampai diganti") : "status kosong, bot jawab biasa"}</p>
+    <div class="field">
+      <span class="field-label">Preset cepat (klik langsung aktif)</span>
+      <div class="preset-list">
+        ${S.presets.map((preset) => `
+          <span class="preset-chip ${preset === status.status ? "active" : ""}">
+            <button type="button" data-action="preset-use" data-value="${esc(preset)}">${esc(preset)}</button>
+          </span>`).join("") || `<span class="muted">belum ada preset</span>`}
+      </div>
+    </div>
+    <div class="field">
+      <label for="statusInput">Status custom</label>
+      <input id="statusInput" type="text" maxlength="80" placeholder="misal lagi makan" value="${esc(status.status || "")}">
+    </div>
+    ${pillField("statusMinutes", "Berlaku", currentMinutes, [
+      { value: "", label: "sampai diganti" },
+      { value: "15", label: "15 menit" },
+      { value: "30", label: "30 menit" },
+      { value: "60", label: "1 jam" },
+      { value: "180", label: "3 jam" }
+    ])}
+    <div class="row">
+      <button type="button" class="primary" data-action="status-save">pakai status ini</button>
+      <button type="button" data-action="status-clear">kosongkan</button>
+    </div>
+    <details class="fold-inline">
+      <summary>edit preset</summary>
+      <div class="preset-list">
+        ${S.presets.map((preset) => `
+          <span class="preset-chip">
+            <button type="button" data-action="preset-use" data-value="${esc(preset)}">${esc(preset)}</button>
+            <button type="button" class="preset-del" data-action="preset-del" data-value="${esc(preset)}" aria-label="Hapus preset">&#10005;</button>
+          </span>`).join("")}
+      </div>
+      <div class="row">
+        <input id="presetInput" type="text" maxlength="40" placeholder="preset baru, misal kuliah">
+        <button type="button" data-action="preset-add">tambah</button>
+      </div>
+    </details>`;
+}
+
+function openStatusModal() {
+  renderStatusModal();
+  const modal = el("statusModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  modal.setAttribute("aria-hidden", "false");
+  if (window.matchMedia("(max-width: 760px)").matches) pushHistoryLayer("status-modal");
+}
+
+function closeStatusModal(fromPopstate) {
+  const modal = el("statusModal");
+  if (!modal || modal.classList.contains("hidden")) return;
+  modal.classList.add("hidden");
+  modal.setAttribute("aria-hidden", "true");
+  if (!fromPopstate && !handlingPopstate && history.state && history.state.layer === "status-modal") {
+    history.back();
+  }
 }
 
 function renderDrafts() {
@@ -1573,12 +1830,19 @@ function renderPengaturan(force) {
   const models = [...current.models];
   while (models.length < 2) models.push({ name: "", label: "", weight: 1, enabled: true, dailyQuota: 100 });
   const warn = [...current.quotaWarnPercents].map(Number).sort((a, b) => b - a);
-  const theme = current.theme;
+  const theme = current.theme || DEFAULT_SETTINGS.theme;
+  const normPreset = normalizeThemePreset(theme.preset);
+  const normMode = theme.mode === "dark" ? "dark" : "light";
+  const computedTheme = getComputedStyle(document.body);
+  const accentHexVal = /^#[0-9a-f]{6}$/i.test(theme.accent || "") ? theme.accent : (computedTheme.getPropertyValue("--accent").trim() || "#00a884");
+  const chatBgHexVal = /^#[0-9a-f]{6}$/i.test(theme.chatBg || "") ? theme.chatBg : (computedTheme.getPropertyValue("--chat-bg").trim() || "#efeae2");
+  const hasCustomAccent = /^#[0-9a-f]{6}$/i.test(theme.accent || "");
+  const hasCustomChatBg = /^#[0-9a-f]{6}$/i.test(theme.chatBg || "");
   const backupFiles = S.backup && Array.isArray(S.backup.files) ? S.backup.files : [];
   const activeModelNames = current.models.filter((item) => item.enabled).map((item) => item.label || item.name).filter(Boolean).join(", ") || "belum ada";
-  const behaviorPreview = `jeda manual ${current.manualPauseMinutes ? current.manualPauseMinutes + " mnt" : "mati"} · jeda ${Math.round(current.replyDelayMinMs / 1000)}-${Math.round(current.replyDelayMaxMs / 1000)} dtk · konteks ${current.contextMessages}`;
+  const behaviorPreview = `jeda ${Math.round(current.replyDelayMinMs / 1000)}-${Math.round(current.replyDelayMaxMs / 1000)} dtk · gabung ${Math.round(current.mergeWindowMs / 1000)} dtk · konteks ${current.contextMessages}`;
   const limitPreview = `teman ${current.limits.friendDaily} · kontak ${current.limits.perContactDaily} · total ${current.limits.totalDaily}`;
-  const themePreview = `${theme.preset || "wa-light"} · ${theme.mode === "dark" ? "gelap" : "terang"}`;
+  const themePreview = `${THEME_PRESET_LABELS[normPreset] || "WhatsApp"} · ${normMode === "dark" ? "gelap" : "terang"}`;
   el("settingsBox").innerHTML = `
     <form data-form="settings">
       <details class="block fold">
@@ -1589,7 +1853,7 @@ function renderPengaturan(force) {
         </div>
         <div class="grid-2">
           ${numberField("setMergeWindow", "Gabung pesan (detik)", Math.round(current.mergeWindowMs / 1000), "pesan beruntun digabung jadi satu konteks", 0, 60)}
-          ${numberField("setManualPause", "Jeda setelah lu balas manual (menit)", current.manualPauseMinutes, "bot minggir dulu kalau lu lagi chat sendiri", 0, 1440)}
+          ${numberField("setContextMessages", "Pesan konteks terakhir", current.contextMessages, "yang dikirim ke model tiap balas", 1, 100)}
         </div>
         ${switchField("setReadReceipts", "Tanda dibaca", "centang biru pas bot baca pesan", current.readReceipts)}
         ${switchField("setTyping", "Indikator mengetik", "tampil lagi mengetik sebelum balas", current.typingIndicator)}
@@ -1602,13 +1866,10 @@ function renderPengaturan(force) {
           { value: "ignore", label: "abaikan total" },
           { value: "log", label: "catat di log aja" }
         ])}
-        <div class="grid-2">
-          ${numberField("setContextMessages", "Pesan konteks terakhir", current.contextMessages, "yang dikirim ke model tiap balas", 1, 100)}
-          <div class="field">
-            <label for="setAdminPhone">Nomor kedua lu</label>
-            <input id="setAdminPhone" type="tel" value="${esc(current.adminPhone || "")}" placeholder="08xxxxxxxxxx" autocomplete="off">
-            <span class="hint">chat dari nomor ini bisa perintah bot</span>
-          </div>
+        <div class="field">
+          <label for="setAdminPhone">Nomor kedua lu</label>
+          <input id="setAdminPhone" type="tel" value="${esc(current.adminPhone || "")}" placeholder="08xxxxxxxxxx" autocomplete="off">
+          <span class="hint">chat dari nomor ini bisa perintah bot</span>
         </div>
       </details>
       <details class="block fold">
@@ -1693,29 +1954,38 @@ function renderPengaturan(force) {
           </div>`).join("")}
       </details>
       <details class="block fold">
-        <summary><span class="fold-label"><span>Tema</span><span class="fold-preview">${esc(themePreview)}</span></span></summary>
+        <summary><span class="fold-label"><span>Tema</span><span id="themeFoldPreview" class="fold-preview">${esc(themePreview)}</span></span></summary>
         <div class="grid-2">
-          ${selectField("setThemePreset", "Preset", theme.preset, [
-            { value: "wa-dark", label: "WA Dark" },
-            { value: "wa-light", label: "WA Light" },
+          ${selectField("setThemeMode", "Mode", normMode, [
+            { value: "light", label: "terang" },
+            { value: "dark", label: "gelap" }
+          ])}
+          ${selectField("setThemePreset", "Palet", normPreset, [
+            { value: "whatsapp", label: "WhatsApp" },
             { value: "midnight", label: "Midnight" },
             { value: "sakura", label: "Sakura" },
             { value: "ocean", label: "Ocean" }
-          ])}
-          ${selectField("setThemeMode", "Mode", theme.mode, [
-            { value: "dark", label: "gelap" },
-            { value: "light", label: "terang" }
           ])}
         </div>
         <div class="grid-2">
           <div class="field">
             <label for="setThemeAccent">Warna aksen</label>
-            <input id="setThemeAccent" type="color" value="${esc(/^#[0-9a-f]{6}$/i.test(theme.accent || "") ? theme.accent : "#00a884")}">
+            <label class="color-control">
+              <input id="setThemeAccent" type="color" data-custom="${hasCustomAccent ? "1" : "0"}" value="${esc(accentHexVal)}">
+              <span id="setThemeAccentHex" class="color-hex">${esc(accentHexVal.toUpperCase())}</span>
+            </label>
           </div>
           <div class="field">
             <label for="setThemeChatBg">Latar chat</label>
-            <input id="setThemeChatBg" type="color" value="${esc(/^#[0-9a-f]{6}$/i.test(theme.chatBg || "") ? theme.chatBg : "#0b141a")}">
+            <label class="color-control">
+              <input id="setThemeChatBg" type="color" data-custom="${hasCustomChatBg ? "1" : "0"}" value="${esc(chatBgHexVal)}">
+              <span id="setThemeChatBgHex" class="color-hex">${esc(chatBgHexVal.toUpperCase())}</span>
+            </label>
           </div>
+        </div>
+        <div class="theme-footer">
+          <span class="hint">perubahan tema otomatis tersimpan</span>
+          <button type="button" class="ghost small" data-action="theme-reset-colors">reset warna</button>
         </div>
       </details>
       <details class="block fold">
@@ -1805,13 +2075,14 @@ function collectSettings() {
     replyScope: current.replyScope,
     replyAllowedContactIds: current.replyAllowedContactIds,
     replyAllowedPhones: current.replyAllowedPhones,
+    replyExcludedContactIds: current.replyExcludedContactIds,
+    replyExcludedPhones: current.replyExcludedPhones,
     replyDelayMinMs: Math.max(0, Math.round(numValue("setDelayMin", 3) * 1000)),
     replyDelayMaxMs: Math.max(0, Math.round(numValue("setDelayMax", 9) * 1000)),
     mergeWindowMs: Math.max(0, Math.round(numValue("setMergeWindow", 4) * 1000)),
     readReceipts: el("setReadReceipts").checked,
     typingIndicator: el("setTyping").checked,
     splitBubbles: el("setSplitBubbles").checked,
-    manualPauseMinutes: Math.max(0, Math.round(numValue("setManualPause", 30))),
     holdBehavior: el("setHoldBehavior").value,
     groupMode: el("setGroupMode").value,
     adminPhone: el("setAdminPhone").value.trim(),
@@ -1833,10 +2104,10 @@ function collectSettings() {
     backupIntervalHours: Math.max(1, Math.round(numValue("setBackupInterval", 24))),
     backupKeep: Math.max(1, Math.round(numValue("setBackupKeep", 7))),
     theme: {
-      preset: el("setThemePreset").value,
-      mode: el("setThemeMode").value,
-      accent: el("setThemeAccent").value,
-      chatBg: el("setThemeChatBg").value,
+      preset: normalizeThemePreset(el("setThemePreset").value),
+      mode: el("setThemeMode").value === "dark" ? "dark" : "light",
+      accent: el("setThemeAccent").dataset.custom === "1" ? el("setThemeAccent").value : "",
+      chatBg: el("setThemeChatBg").dataset.custom === "1" ? el("setThemeChatBg").value : "",
       design: "streak-wa"
     }
   };
@@ -1904,16 +2175,19 @@ const actions = {
       }
     }
     if (["setThemePreset", "setThemeMode"].includes(target.dataset.target)) {
-      document.body.dataset.preset = el("setThemePreset").value;
-      document.body.dataset.mode = el("setThemeMode").value;
-      document.body.style.removeProperty("--accent");
-      document.body.style.removeProperty("--accent-dark");
-      document.body.style.removeProperty("--chat-bg");
-      const computed = getComputedStyle(document.body);
-      const accent = computed.getPropertyValue("--accent").trim();
-      const chatBg = computed.getPropertyValue("--chat-bg").trim();
-      if (/^#[0-9a-f]{6}$/i.test(accent)) el("setThemeAccent").value = accent;
-      if (/^#[0-9a-f]{6}$/i.test(chatBg)) el("setThemeChatBg").value = chatBg;
+      const accentInput = el("setThemeAccent");
+      const chatBgInput = el("setThemeChatBg");
+      if (accentInput) accentInput.dataset.custom = "0";
+      if (chatBgInput) chatBgInput.dataset.custom = "0";
+      const nextTheme = {
+        preset: normalizeThemePreset(el("setThemePreset").value),
+        mode: el("setThemeMode").value === "dark" ? "dark" : "light",
+        accent: "",
+        chatBg: ""
+      };
+      applyTheme(nextTheme);
+      syncThemeControlsFromComputed();
+      await saveThemePatch(nextTheme);
     }
   },
   "open-bot": async () => {
@@ -1954,8 +2228,10 @@ const actions = {
     await saveSettings({ ...settings(), globalMode: target.dataset.value }, ["kontrolTop"], "cara balas diganti");
   },
   "reply-scope": async (target) => {
-    const nextScope = target.dataset.value === "selected" ? "selected" : "everyone";
-    await saveSettings({ ...settings(), replyScope: nextScope }, ["kontrolTop"], nextScope === "selected" ? "mode hanya terpilih aktif" : "mode semua orang aktif");
+    const val = target.dataset.value;
+    const nextScope = val === "selected" ? "selected" : val === "except" ? "except" : "everyone";
+    const msg = nextScope === "selected" ? "mode hanya terpilih aktif" : nextScope === "except" ? "mode kecuali aktif" : "mode semua orang aktif";
+    await saveSettings({ ...settings(), replyScope: nextScope }, ["kontrolTop"], msg);
   },
   "allowed-contact-toggle": async (target) => {
     const id = Number(target.dataset.id);
@@ -1987,22 +2263,76 @@ const actions = {
     const nextPhones = current.replyAllowedPhones.filter((item) => item !== target.dataset.value);
     await saveSettings({ ...current, replyAllowedPhones: nextPhones }, ["kontrolTop"], "nomor dihapus dari daftar");
   },
+  "excluded-contact-toggle": async (target) => {
+    const id = Number(target.dataset.id);
+    if (!Number.isFinite(id) || id <= 0) return;
+    const current = settings();
+    const exists = current.replyExcludedContactIds.includes(id);
+    const nextIds = exists
+      ? current.replyExcludedContactIds.filter((item) => item !== id)
+      : [...current.replyExcludedContactIds, id];
+    await saveSettings({ ...current, replyExcludedContactIds: nextIds }, ["kontrolTop"], exists ? "kontak dihapus dari pengecualian" : "kontak dikecualikan");
+  },
+  "excluded-phone-add": async () => {
+    const field = el("excludedPhoneInput");
+    const raw = field ? field.value.replace(/\D/g, "").replace(/^0/, "62") : "";
+    if (!raw || raw.length < 8) {
+      toast("nomor belum valid");
+      return;
+    }
+    const current = settings();
+    if (current.replyExcludedPhones.includes(raw)) {
+      toast("nomor itu sudah ada");
+      return;
+    }
+    await saveSettings({ ...current, replyExcludedPhones: [...current.replyExcludedPhones, raw] }, ["kontrolTop"], "nomor dikecualikan");
+  },
+  "excluded-phone-del": async (target) => {
+    const current = settings();
+    const nextPhones = current.replyExcludedPhones.filter((item) => item !== target.dataset.value);
+    await saveSettings({ ...current, replyExcludedPhones: nextPhones }, ["kontrolTop"], "nomor dihapus dari pengecualian");
+  },
+  "status-modal-open": async () => {
+    openStatusModal();
+  },
+  "status-modal-close": async () => {
+    closeStatusModal();
+  },
+  "theme-reset-colors": async () => {
+    const accentInput = el("setThemeAccent");
+    const chatBgInput = el("setThemeChatBg");
+    if (accentInput) accentInput.dataset.custom = "0";
+    if (chatBgInput) chatBgInput.dataset.custom = "0";
+    const nextTheme = {
+      preset: normalizeThemePreset(el("setThemePreset") ? el("setThemePreset").value : settings().theme.preset),
+      mode: (el("setThemeMode") ? el("setThemeMode").value : settings().theme.mode) === "dark" ? "dark" : "light",
+      accent: "",
+      chatBg: ""
+    };
+    applyTheme(nextTheme);
+    syncThemeControlsFromComputed();
+    await saveThemePatch(nextTheme);
+  },
   "status-save": async () => {
-    const minutes = el("statusMinutes").value ? Number(el("statusMinutes").value) : null;
+    const minutesField = el("statusMinutes");
+    const minutes = minutesField && minutesField.value ? Number(minutesField.value) : null;
     const data = await api("POST", "/api/status", { status: el("statusInput").value.trim(), minutes });
-    applyState(data, ["kontrolTop"]);
+    applyState(data, []);
+    renderStatusModal();
     toast("status disimpan");
   },
   "status-clear": async () => {
     const data = await api("POST", "/api/status", { status: "", minutes: null });
-    applyState(data, ["kontrolTop"]);
+    applyState(data, []);
+    renderStatusModal();
     toast("status dikosongkan");
   },
   "preset-use": async (target) => {
     const minutesField = el("statusMinutes");
     const minutes = minutesField && minutesField.value ? Number(minutesField.value) : null;
     const data = await api("POST", "/api/status", { status: target.dataset.value, minutes });
-    applyState(data, ["kontrolTop"]);
+    applyState(data, []);
+    renderStatusModal();
     toast("status: " + target.dataset.value);
   },
   "preset-add": async () => {
@@ -2013,12 +2343,14 @@ const actions = {
       return;
     }
     const data = await api("POST", "/api/presets", { presets: [...S.presets, value] });
-    applyState(data, ["kontrolTop"]);
+    applyState(data, []);
+    renderStatusModal();
     toast("preset ditambah");
   },
   "preset-del": async (target) => {
     const data = await api("POST", "/api/presets", { presets: S.presets.filter((item) => item !== target.dataset.value) });
-    applyState(data, ["kontrolTop"]);
+    applyState(data, []);
+    renderStatusModal();
     toast("preset dihapus");
   },
   "draft-approve": async (target) => {
@@ -2453,7 +2785,7 @@ function openChatMenu(jid, x, y) {
   menu.id = "chatMenu";
   menu.className = "chat-menu";
   const baseMode = contact ? (contact.mode === "block" ? "off" : contact.mode === "draft" ? "auto" : contact.mode) : "";
-  const normMode = contact && settings().replyScope === "selected" && !isChatAllowedByScope(chat, contact) ? "off" : baseMode;
+  const normMode = contact && (settings().replyScope === "selected" || settings().replyScope === "except") && !isChatAllowedByScope(chat, contact) ? "off" : baseMode;
   const modeRow = contact ? `<div class="chat-menu-label">mode balas ${esc(contact.name)}</div><div class="chat-menu-modes">${["auto", "off"].map((mode) => `<button type="button" class="${normMode === mode ? "active" : ""}" data-menu-mode="${mode}">${MODE_LABELS[mode]}</button>`).join("")}</div>` : "";
   menu.innerHTML = `
     <button type="button" data-menu="open"><span class="menu-icon">${MENU_ICONS.open}</span>buka chat</button>
@@ -2582,11 +2914,14 @@ document.addEventListener("input", (event) => {
     renderChats();
   }
   if (["setThemeAccent", "setThemeChatBg"].includes(event.target.id)) {
+    event.target.dataset.custom = "1";
+    const hexEl = el(event.target.id + "Hex");
+    if (hexEl) hexEl.textContent = event.target.value.toUpperCase();
     applyTheme({
-      preset: el("setThemePreset").value,
-      mode: el("setThemeMode").value,
-      accent: el("setThemeAccent").value,
-      chatBg: el("setThemeChatBg").value
+      preset: normalizeThemePreset(el("setThemePreset").value),
+      mode: el("setThemeMode").value === "dark" ? "dark" : "light",
+      accent: el("setThemeAccent").dataset.custom === "1" ? el("setThemeAccent").value : "",
+      chatBg: el("setThemeChatBg").dataset.custom === "1" ? el("setThemeChatBg").value : ""
     });
   }
 });
@@ -2596,6 +2931,17 @@ document.addEventListener("change", (event) => {
   if (guard) dirtyGuards.add(guard.dataset.guard);
   if (event.target.classList.contains("m-enabled")) {
     syncModelSplitUI();
+  }
+  if (["setThemeAccent", "setThemeChatBg"].includes(event.target.id)) {
+    event.target.dataset.custom = "1";
+    const hexEl = el(event.target.id + "Hex");
+    if (hexEl) hexEl.textContent = event.target.value.toUpperCase();
+    void runAction(() => saveThemePatch({
+      preset: normalizeThemePreset(el("setThemePreset").value),
+      mode: el("setThemeMode").value === "dark" ? "dark" : "light",
+      accent: el("setThemeAccent").dataset.custom === "1" ? el("setThemeAccent").value : "",
+      chatBg: el("setThemeChatBg").dataset.custom === "1" ? el("setThemeChatBg").value : ""
+    }));
   }
   if (event.target.dataset && event.target.dataset.accAvatarFile && event.target.files.length) {
     const id = event.target.dataset.accAvatarFile;
@@ -2675,9 +3021,12 @@ el("backButton").addEventListener("click", () => {
 });
 window.addEventListener("popstate", () => {
   handlingPopstate = true;
+  const statusModal = el("statusModal");
   const modal = el("accountModal");
   const drawer = el("contactInfoDrawer");
-  if (modal && !modal.classList.contains("hidden")) {
+  if (statusModal && !statusModal.classList.contains("hidden")) {
+    closeStatusModal(true);
+  } else if (modal && !modal.classList.contains("hidden")) {
     closeAccountModal(true);
   } else if (drawer && drawer.classList.contains("open")) {
     closeInfoDrawer(true);
@@ -2790,7 +3139,6 @@ function renderInfoKontak() {
   const proposals = contact ? S.proposals.filter((item) => item.contactId === contact.id) : [];
   const connected = contact ? Boolean(contact.pnJid || contact.lidJid) : true;
   const modeValue = contact ? (contact.mode === "block" ? "off" : contact.mode === "draft" ? "auto" : contact.mode) : "";
-  const paused = isContactPaused(contact);
   const allowedByScope = isChatAllowedByScope(chat, contact);
   drawer.innerHTML = `
     <div class="info-drawer-head">
@@ -2805,18 +3153,11 @@ function renderInfoKontak() {
         <div class="info-pills">
           ${contact ? `<span class="chip accent">${esc(LEVEL_LABELS[contact.level] || contact.level)}</span>
           <span class="chip ${modeValue === "off" ? "danger-chip" : ""}">mode ${esc(MODE_LABELS[modeValue] || modeValue)}</span>` : `<span class="chip">belum jadi kontak</span>`}
-          ${paused ? `<span class="chip warn">jeda sampai ${esc(fmtTime(contact.pauseUntil))}</span>` : ""}
           ${!allowedByScope ? `<span class="chip warn">di luar daftar balas</span>` : ""}
           ${chat.pinned ? `<span class="chip">disematkan</span>` : ""}
           ${chat.archived ? `<span class="chip">diarsipkan</span>` : ""}
         </div>
       </div>
-      ${paused ? `
-      <div class="info-card info-notice">
-        <div class="info-section-title">bot lagi jeda</div>
-        <p>bot minggir sampai ${esc(fmtTime(contact.pauseUntil))} karena lu habis balas manual</p>
-        <button type="button" class="primary" data-info-unpause="${esc(contact.id)}">lanjutkan sekarang</button>
-      </div>` : ""}
       ${!allowedByScope ? `
       <div class="info-card info-notice">
         <div class="info-section-title">di luar daftar balas</div>
@@ -2951,11 +3292,18 @@ if (el("accountModal")) {
   });
 }
 
+if (el("statusModal")) {
+  el("statusModal").addEventListener("click", (event) => {
+    if (event.target.id === "statusModal") closeStatusModal();
+  });
+}
+
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     closeInfoDrawer();
     closeChatMenu();
     closeAccountModal();
+    closeStatusModal();
     closeQuotaPopover();
   }
 });
@@ -2968,16 +3316,6 @@ el("contactInfoDrawer").addEventListener("click", async (event) => {
   if (event.target.closest("[data-info-persona]")) {
     closeInfoDrawer();
     openPersonaForActiveChat();
-    return;
-  }
-  const unpauseButton = event.target.closest("[data-info-unpause]");
-  if (unpauseButton) {
-    await runAction(async () => {
-      const data = await api("POST", "/api/contacts/" + encodeURIComponent(unpauseButton.dataset.infoUnpause) + "/unpause", {});
-      if (data && data.state) applyState(data.state, []);
-      renderInfoKontak();
-      toast("jeda dicabut, bot aktif lagi");
-    });
     return;
   }
   if (event.target.closest("[data-info-allow-chat]") && ui.activeJid) {
@@ -3137,18 +3475,83 @@ el("selectCopy").addEventListener("click", async () => {
   toast(lines.length + " pesan disalin");
 });
 
+if (el("replyPreview")) {
+  el("replyPreview").addEventListener("click", (event) => {
+    if (event.target.closest("[data-reply-cancel]")) setReplyTarget(null);
+  });
+}
+
+if (el("messageList")) {
+  el("messageList").addEventListener("click", (event) => {
+    const replyBtn = event.target.closest("[data-reply-id]");
+    if (replyBtn) {
+      const id = Number(replyBtn.dataset.replyId);
+      const msg = ui.messages.find((item) => item.id === id);
+      if (msg) setReplyTarget(msg);
+      return;
+    }
+    const saveStickerBtn = event.target.closest("[data-save-sticker]");
+    if (saveStickerBtn) {
+      const mediaUrl = saveStickerBtn.dataset.saveSticker || "";
+      if (!mediaUrl) return;
+      const tag = prompt("kasih label stiker ini (contoh: ketawa, santai, kaget):");
+      if (!tag || !tag.trim()) return;
+      void runAction(async () => {
+        const data = await api("POST", "/api/stickers", { mediaUrl, tag: tag.trim() });
+        stickerCache = Array.isArray(data.stickers) ? data.stickers : [];
+        renderStickers();
+        toast("stiker disimpan ke koleksi bot");
+      });
+      return;
+    }
+    const reactOpenBtn = event.target.closest("[data-react-open]");
+    if (reactOpenBtn) {
+      const waId = reactOpenBtn.dataset.reactOpen || "";
+      ui.reactPickerWaId = ui.reactPickerWaId === waId ? null : waId;
+      renderMessages(true);
+      return;
+    }
+    const reactPickBtn = event.target.closest("[data-react-pick]");
+    if (reactPickBtn) {
+      void sendReactionFor(reactPickBtn.dataset.waId || "", reactPickBtn.dataset.reactPick || "");
+      return;
+    }
+    const reactToggleBtn = event.target.closest("[data-react-toggle]");
+    if (reactToggleBtn) {
+      void sendReactionFor(reactToggleBtn.dataset.waId || "", reactToggleBtn.dataset.reactToggle || "");
+      return;
+    }
+    const jumpBtn = event.target.closest("[data-quote-jump]");
+    if (jumpBtn) {
+      const waId = jumpBtn.dataset.quoteJump || "";
+      if (!waId) return;
+      const nodes = [...document.querySelectorAll(".bubble[data-wa-id]")];
+      const targetNode = nodes.find((node) => node.dataset.waId === waId);
+      if (targetNode) {
+        targetNode.scrollIntoView({ behavior: "smooth", block: "center" });
+        targetNode.classList.remove("quote-flash");
+        void targetNode.offsetWidth;
+        targetNode.classList.add("quote-flash");
+        setTimeout(() => targetNode.classList.remove("quote-flash"), 1400);
+      }
+    }
+  });
+}
+
 if (el("chatComposer")) {
   el("chatComposer").addEventListener("submit", (event) => {
     event.preventDefault();
     const input = el("chatComposerInput");
     const text = input ? input.value.trim() : "";
     if (!ui.activeJid || !text) return;
+    const quotedWaId = ui.replyTarget && ui.replyTarget.chatJid === ui.activeJid ? ui.replyTarget.waId : null;
     void runAction(async () => {
       const sendBtn = el("chatComposerSend");
       if (sendBtn) sendBtn.disabled = true;
       try {
-        const data = await api("POST", "/api/chats/send", { jid: ui.activeJid, text });
+        const data = await api("POST", "/api/chats/send", { jid: ui.activeJid, text, quotedWaId });
         if (input) input.value = "";
+        setReplyTarget(null);
         if (data && data.state) applyState(data.state);
         await loadMessages(ui.activeJid);
       } finally {
@@ -3266,6 +3669,18 @@ function connectEvents() {
       }
     } catch {}
   });
+  events.addEventListener("reaction", (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      if (data && data.waId && data.chatJid === ui.activeJid) {
+        const found = ui.messages.find((item) => item.waId === data.waId);
+        if (found && data.reactions && typeof data.reactions === "object") {
+          found.reactions = data.reactions;
+          renderMessages(true);
+        }
+      }
+    } catch {}
+  });
   events.addEventListener("message_deleted", (event) => {
     try {
       const data = JSON.parse(event.data);
@@ -3331,6 +3746,42 @@ function connectEvents() {
     el("connectionText").textContent = "dashboard lagi nyambung ulang";
   };
 }
+
+document.addEventListener("click", (event) => {
+  const delBtn = event.target.closest("[data-sticker-del]");
+  if (!delBtn) return;
+  const id = Number(delBtn.dataset.stickerDel);
+  if (!Number.isFinite(id)) return;
+  void runAction(async () => {
+    const data = await api("POST", "/api/stickers/delete", { id });
+    stickerCache = Array.isArray(data.stickers) ? data.stickers : [];
+    renderStickers();
+    toast("stiker dihapus dari koleksi");
+  });
+});
+
+document.addEventListener("submit", (event) => {
+  if (event.target.id !== "stickerUploadForm") return;
+  event.preventDefault();
+  const tagInput = el("stickerTagInput");
+  const fileInput = el("stickerFileInput");
+  const tag = tagInput ? tagInput.value.trim() : "";
+  const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+  if (!tag || !file) return;
+  if (file.size > 600000) return toast("ukuran file .webp maksimal 600KB");
+  const reader = new FileReader();
+  reader.onload = () => {
+    const dataUrl = String(reader.result || "");
+    if (!dataUrl.startsWith("data:image/webp;base64,")) return toast("file harus format .webp");
+    void runAction(async () => {
+      const data = await api("POST", "/api/stickers", { dataUrl, tag });
+      stickerCache = Array.isArray(data.stickers) ? data.stickers : [];
+      renderStickers();
+      toast("stiker ditambahkan ke koleksi bot");
+    });
+  };
+  reader.readAsDataURL(file);
+});
 
 applyRailState();
 renderAll([]);

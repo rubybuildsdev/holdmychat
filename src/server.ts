@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { accountDir, createAccount, currentAccountId, deleteAccount, getAccount, runWithAccount, setAccountAvatar, updateAccount } from "./accounts.js";
 import { backupSummary, createBackupData, restoreBackup, runBackup, type BackupData } from "./backup.js";
-import { queueIncoming, sendAdminMessage, sendReply, testSent } from "./bot.js";
+import { queueIncoming, sendAdminMessage, sendAdminReaction, sendReply, testSent } from "./bot.js";
 import { config } from "./config.js";
 import { classifyMessage, holdDraftText } from "./decision.js";
 import {
@@ -12,12 +12,14 @@ import {
   addMemory,
   addProposal,
   addSimulatorExample,
+  addSticker,
   approveProposal,
   createContact,
   dashboardPinSet,
   deleteContact,
   deleteMemory,
   deleteSimulatorExample,
+  deleteSticker,
   getContact,
   getDraft,
   getPresets,
@@ -32,6 +34,7 @@ import {
   listMessages,
   listProposals,
   listSimulatorExamples,
+  listStickers,
   chatAction,
   deleteMessages,
   clearChat,
@@ -446,11 +449,83 @@ export function startServer(): http.Server {
           const body = await readJson(request);
           const jid = typeof body.jid === "string" ? body.jid : "";
           const text = typeof body.text === "string" ? body.text.trim() : "";
+          const quotedWaId = typeof body.quotedWaId === "string" && body.quotedWaId ? body.quotedWaId : null;
           if (!jid || !text) throw new Error("chat atau pesan tidak valid");
           const chat = listChats().find((item) => item.jid === jid);
-          await sendAdminMessage(jid, text, chat?.name ?? "");
+          await sendAdminMessage(jid, text, chat?.name ?? "", quotedWaId);
           broadcastState();
           sendJson(response, 200, { ok: true, state: statePayload(request) });
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/messages/react") {
+          const body = await readJson(request);
+          const jid = typeof body.jid === "string" ? body.jid : "";
+          const waId = typeof body.waId === "string" ? body.waId : "";
+          const emoji = typeof body.emoji === "string" ? body.emoji : "";
+          if (!jid || !waId) throw new Error("pesan tidak valid");
+          const message = await sendAdminReaction(jid, waId, emoji);
+          sendJson(response, 200, { ok: true, message });
+          return;
+        }
+        const stickerMatch = method === "GET" ? url.pathname.match(/^\/api\/stickers\/([a-zA-Z0-9_-]+)\/([a-zA-Z0-9._-]+)$/) : null;
+        if (stickerMatch) {
+          const targetAccount = getAccount(stickerMatch[1])?.id ?? "utama";
+          const stickerDir = path.join(accountDir(targetAccount), "stickers");
+          const filePath = path.join(stickerDir, path.basename(stickerMatch[2]));
+          if (filePath.startsWith(stickerDir) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+            response.writeHead(200, {
+              "content-type": "image/webp",
+              "cache-control": "private, max-age=86400"
+            });
+            fs.createReadStream(filePath).pipe(response);
+            return;
+          }
+          sendJson(response, 404, { error: "stiker tidak ditemukan" });
+          return;
+        }
+        if (method === "GET" && url.pathname === "/api/stickers") {
+          sendJson(response, 200, { stickers: listStickers() });
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/stickers") {
+          const body = await readJson(request);
+          const tag = typeof body.tag === "string" ? body.tag.trim().slice(0, 60) : "";
+          if (!tag) throw new Error("label atau tag stiker wajib diisi");
+          const accountId = currentAccountId();
+          const stickerDir = path.join(accountDir(accountId), "stickers");
+          fs.mkdirSync(stickerDir, { recursive: true });
+          const filename = `stk-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.webp`;
+          const destPath = path.join(stickerDir, filename);
+          if (typeof body.dataUrl === "string" && body.dataUrl.startsWith("data:image/webp;base64,")) {
+            const buffer = Buffer.from(body.dataUrl.slice("data:image/webp;base64,".length), "base64");
+            if (buffer.length === 0 || buffer.length > 600_000) throw new Error("ukuran stiker maksimal 600KB");
+            fs.writeFileSync(destPath, buffer);
+          } else if (typeof body.mediaUrl === "string") {
+            const match = body.mediaUrl.match(/^\/api\/media\/(?:([a-zA-Z0-9_-]+)\/)?([a-zA-Z0-9._-]+)$/);
+            if (!match) throw new Error("sumber stiker tidak valid");
+            const srcAccount = match[1] ? (getAccount(match[1])?.id ?? "utama") : accountId;
+            const mediaDir = path.join(accountDir(srcAccount), "media");
+            const srcPath = path.join(mediaDir, path.basename(match[2]));
+            if (!srcPath.startsWith(mediaDir) || !fs.existsSync(srcPath)) throw new Error("file stiker tidak ditemukan");
+            if (path.extname(srcPath).toLowerCase() !== ".webp") throw new Error("stiker harus format .webp");
+            fs.copyFileSync(srcPath, destPath);
+          } else {
+            throw new Error("file stiker harus format .webp");
+          }
+          const sticker = addSticker(filename, tag);
+          sendJson(response, 200, { ok: true, sticker, stickers: listStickers() });
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/stickers/delete") {
+          const body = await readJson(request);
+          const id = Number(body.id);
+          if (!Number.isFinite(id)) throw new Error("id stiker tidak valid");
+          const removed = deleteSticker(id);
+          if (removed) {
+            const filePath = path.join(accountDir(currentAccountId()), "stickers", path.basename(removed.filename));
+            try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
+          }
+          sendJson(response, 200, { ok: true, stickers: listStickers() });
           return;
         }
         const mediaMatch = method === "GET" ? url.pathname.match(/^\/api\/media\/(?:([a-zA-Z0-9_-]+)\/)?([a-zA-Z0-9._-]+)$/) : null;
@@ -488,15 +563,6 @@ export function startServer(): http.Server {
             const resolved = await resolveContactLid(contact);
             broadcastState();
             sendJson(response, 200, { contact: resolved, state: statePayload(request) });
-            return;
-          }
-          if (method === "POST" && contactMatch[2] === "/unpause") {
-            const contact = getContact(id);
-            if (!contact) throw new Error("kontak tidak ditemukan");
-            const updated = updateContact(id, { pauseUntil: 0 });
-            addLog("info", `jeda balas manual di kontak ${contact.name} dicabut`);
-            broadcastState();
-            sendJson(response, 200, { contact: updated, state: statePayload(request) });
             return;
           }
           if (method === "PUT") {

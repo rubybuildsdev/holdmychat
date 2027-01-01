@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <title>Bot WhatsApp Ruby</title>
-  <link rel="stylesheet" href="/styles.css?v=20270101-7">
+  <link rel="stylesheet" href="/styles.css?v=20270102-4">
 </head>
-<body data-mobile-view="chat" data-view="chat" data-preset="wa-light" data-mode="light">
+<body data-mobile-view="chat" data-view="chat" data-preset="whatsapp" data-mode="light">
   <header class="topbar">
     <div class="brand">
       <div class="brand-text">
@@ -24,7 +24,7 @@
         </svg>
       </button>
       <button id="connectToggleBtn" type="button" class="connect-btn" data-action="connection-toggle">sambungkan</button>
-      <span id="botBadge" class="badge off">bot mati</span>
+      <button id="botBadge" type="button" class="badge off" data-action="open-bot" title="Buka kontrol bot">bot mati</button>
       <button id="logoutButton" type="button" class="ghost hidden">keluar</button>
     </div>
   </header>
@@ -66,6 +66,7 @@
         <input id="chatSearch" type="search" placeholder="cari nama atau isi chat" autocomplete="off">
       </div>
       <div id="chatStatusBar"></div>
+      <div id="statusQuickBar"></div>
       <div id="qrBox" class="qr-box hidden">
         <img id="qrImage" alt="QR WhatsApp">
         <p>pindai dari WhatsApp di HP, menu perangkat tertaut</p>
@@ -100,6 +101,7 @@
       <div id="messageList" class="message-list">
         <p class="empty">chat pribadi yang masuk bakal tampil di sini</p>
       </div>
+      <div id="replyPreview" class="reply-preview hidden"></div>
       <form id="chatComposer" class="chat-composer hidden">
         <input id="chatComposerInput" type="text" placeholder="ketik pesan sebagai admin" autocomplete="off">
         <button id="chatComposerSend" type="submit" class="primary">kirim</button>
@@ -157,9 +159,19 @@
     </div>
   </div>
 
+  <div id="statusModal" class="modal-overlay hidden" aria-hidden="true">
+    <div class="modal-card status-modal-card">
+      <div class="modal-head">
+        <h2>Status lu</h2>
+        <button type="button" class="ghost icon-btn" data-action="status-modal-close" aria-label="Tutup">&#10005;</button>
+      </div>
+      <div id="statusModalBody" class="status-modal-body"></div>
+    </div>
+  </div>
+
   <div id="quotaPopover" class="quota-popover hidden" aria-hidden="true"></div>
   <div id="toast" class="toast hidden" role="status"></div>
 
-  <script src="/app.js?v=20270101-7"></script>
+  <script src="/app.js?v=20270102-4"></script>
 </body>
 </html>

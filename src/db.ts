@@ -32,16 +32,17 @@ export type ModelSetting = {
 
 export type AppSettings = {
   globalMode: "auto" | "draft" | "off";
-  replyScope: "everyone" | "selected";
+  replyScope: "everyone" | "selected" | "except";
   replyAllowedContactIds: number[];
   replyAllowedPhones: string[];
+  replyExcludedContactIds: number[];
+  replyExcludedPhones: string[];
   replyDelayMinMs: number;
   replyDelayMaxMs: number;
   mergeWindowMs: number;
   readReceipts: boolean;
   typingIndicator: boolean;
   splitBubbles: boolean;
-  manualPauseMinutes: number;
   holdBehavior: "draft" | "silent" | "reply";
   groupMode: "ignore" | "log";
   adminPhone: string;
@@ -62,13 +63,14 @@ export const defaultSettings: AppSettings = {
   replyScope: "everyone",
   replyAllowedContactIds: [],
   replyAllowedPhones: [],
+  replyExcludedContactIds: [],
+  replyExcludedPhones: [],
   replyDelayMinMs: 2500,
   replyDelayMaxMs: 7000,
   mergeWindowMs: 4000,
   readReceipts: true,
   typingIndicator: true,
   splitBubbles: true,
-  manualPauseMinutes: 30,
   holdBehavior: "silent",
   groupMode: "ignore",
   adminPhone: "",
@@ -84,7 +86,7 @@ export const defaultSettings: AppSettings = {
   backupEnabled: true,
   backupIntervalHours: 24,
   backupKeep: 14,
-  theme: { preset: "WA Dark", mode: "dark", accent: "#00a884", chatBg: "#0b141a" }
+  theme: { preset: "whatsapp", mode: "dark", accent: "", chatBg: "" }
 };
 
 export type ChatRow = {
@@ -113,9 +115,14 @@ export type MessageRow = {
   viewOnce: boolean;
   receiptStatus: number;
   deletedBySender: boolean;
+  quotedWaId: string;
+  quotedText: string;
+  quotedSender: string;
+  reactions: Record<string, string>;
 };
 
 export type LogRow = { id: number; level: string; message: string; createdAt: number };
+export type StickerRow = { id: number; filename: string; tag: string; url: string; createdAt: number };
 
 export type ContactRow = {
   id: number;
@@ -186,12 +193,18 @@ function mergeSettings(input: Partial<AppSettings>): AppSettings {
       ? input.models.map((model, index) => ({ ...(defaultSettings.models[index] ?? defaultSettings.models[0]), ...model }))
       : defaultSettings.models,
     quotaWarnPercents: Array.isArray(input.quotaWarnPercents) ? input.quotaWarnPercents : defaultSettings.quotaWarnPercents,
-    replyScope: input.replyScope === "selected" ? "selected" : "everyone",
+    replyScope: input.replyScope === "selected" ? "selected" : input.replyScope === "except" ? "except" : "everyone",
     replyAllowedContactIds: Array.isArray(input.replyAllowedContactIds)
       ? [...new Set(input.replyAllowedContactIds.map(Number).filter((id) => Number.isFinite(id) && id > 0))]
       : [],
     replyAllowedPhones: Array.isArray(input.replyAllowedPhones)
       ? [...new Set(input.replyAllowedPhones.map((item) => normalizePhone(String(item ?? ""))).filter(Boolean))]
+      : [],
+    replyExcludedContactIds: Array.isArray(input.replyExcludedContactIds)
+      ? [...new Set(input.replyExcludedContactIds.map(Number).filter((id) => Number.isFinite(id) && id > 0))]
+      : [],
+    replyExcludedPhones: Array.isArray(input.replyExcludedPhones)
+      ? [...new Set(input.replyExcludedPhones.map((item) => normalizePhone(String(item ?? ""))).filter(Boolean))]
       : []
   };
   merged.adminPhone = normalizePhone(merged.adminPhone);
@@ -213,27 +226,60 @@ export function getSettings(): AppSettings {
       globalPart = JSON.parse(rawGlobal) as Partial<AppSettings>;
     } catch {}
   }
+  const accountModels = Array.isArray(accountPart.models) && accountPart.models.length > 0 ? accountPart.models : null;
+  const globalModels = Array.isArray(globalPart.models) && globalPart.models.length > 0 ? globalPart.models : null;
+  let models: ModelSetting[] = defaultSettings.models;
+  if (globalModels) {
+    const byName = new Map((accountModels ?? []).map((item) => [item.name, item]));
+    models = globalModels.map((gm) => {
+      const local = byName.get(gm.name);
+      return {
+        ...gm,
+        weight: typeof local?.weight === "number" ? local.weight : gm.weight,
+        enabled: typeof local?.enabled === "boolean" ? local.enabled : gm.enabled,
+        dailyQuota: gm.dailyQuota
+      };
+    });
+  } else if (accountModels) {
+    models = accountModels;
+  }
   return mergeSettings({
     ...accountPart,
     ...(globalPart.theme ? { theme: globalPart.theme } : {}),
-    ...(globalPart.models ? { models: globalPart.models } : {}),
+    models,
     ...(globalPart.quotaWarnPercents ? { quotaWarnPercents: globalPart.quotaWarnPercents } : {}),
     ...(globalPart.lowQuotaMode ? { lowQuotaMode: globalPart.lowQuotaMode } : {})
   });
 }
 
 export function saveSettings(input: Partial<AppSettings>): AppSettings {
-  const merged = mergeSettings({ ...getSettings(), ...input });
+  const prev = getSettings();
+  const merged = mergeSettings({ ...prev, ...input });
   setSetting("app_settings_v2", JSON.stringify(merged));
+  let prevGlobal: Partial<AppSettings> = {};
+  const rawGlobal = getGlobalSetting("global_app_settings");
+  if (rawGlobal) {
+    try {
+      prevGlobal = JSON.parse(rawGlobal) as Partial<AppSettings>;
+    } catch {}
+  }
+  const prevGlobalByName = new Map((Array.isArray(prevGlobal.models) ? prevGlobal.models : []).map((item) => [item.name, item]));
+  const nextGlobalModels = merged.models.map((item) => {
+    const existing = prevGlobalByName.get(item.name);
+    return {
+      name: item.name,
+      label: item.label,
+      weight: existing ? existing.weight : item.weight,
+      enabled: existing ? existing.enabled : item.enabled,
+      dailyQuota: item.dailyQuota
+    };
+  });
   setGlobalSetting("global_app_settings", JSON.stringify({
     theme: merged.theme,
-    models: merged.models,
+    models: nextGlobalModels,
     quotaWarnPercents: merged.quotaWarnPercents,
     lowQuotaMode: merged.lowQuotaMode
   }));
-  if (merged.manualPauseMinutes <= 0) {
-    db.prepare("UPDATE contacts SET pause_until = 0 WHERE pause_until > 0").run();
-  }
   addLog("info", "pengaturan diperbarui dari dashboard");
   return merged;
 }
@@ -436,14 +482,43 @@ export function listChats(): ChatRow[] {
   `).all() as ChatRow[];
 }
 
-export function listMessages(chatJid: string, limit = 200): MessageRow[] {
-  const rows = db.prepare(`
-    SELECT id, wa_id AS waId, chat_jid AS chatJid, from_me AS fromMeRaw, sender_name AS senderName,
-      text, created_at AS createdAt, category, media_url AS mediaUrl, media_mime AS mediaMime,
-      view_once AS viewOnceRaw, receipt_status AS receiptStatus, deleted_by_sender AS deletedBySenderRaw
-    FROM messages WHERE chat_jid = ? ORDER BY created_at DESC, id DESC LIMIT ?
-  `).all(chatJid, limit) as Array<Omit<MessageRow, "fromMe" | "deletedBySender" | "viewOnce"> & { fromMeRaw: number; viewOnceRaw: number; deletedBySenderRaw: number }>;
-  return rows.reverse().map((row) => ({
+function parseReactions(raw: string | null | undefined): Record<string, string> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const out: Record<string, string> = {};
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value === "string" && value) out[key] = value;
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+}
+
+type RawMessageRow = {
+  id: number;
+  waId: string;
+  chatJid: string;
+  fromMeRaw: number;
+  senderName: string;
+  text: string;
+  createdAt: number;
+  category: string;
+  mediaUrl: string;
+  mediaMime: string;
+  viewOnceRaw: number;
+  receiptStatus: number;
+  deletedBySenderRaw: number;
+  quotedWaId: string;
+  quotedText: string;
+  quotedSender: string;
+  reactionsJson: string;
+};
+
+function mapMessageRow(row: RawMessageRow): MessageRow {
+  return {
     id: row.id,
     waId: row.waId,
     chatJid: row.chatJid,
@@ -456,8 +531,34 @@ export function listMessages(chatJid: string, limit = 200): MessageRow[] {
     mediaMime: row.mediaMime ?? "",
     viewOnce: row.viewOnceRaw === 1,
     receiptStatus: Number(row.receiptStatus ?? 0),
-    deletedBySender: row.deletedBySenderRaw === 1
-  }));
+    deletedBySender: row.deletedBySenderRaw === 1,
+    quotedWaId: row.quotedWaId ?? "",
+    quotedText: row.quotedText ?? "",
+    quotedSender: row.quotedSender ?? "",
+    reactions: parseReactions(row.reactionsJson)
+  };
+}
+
+const messageSelectCols = `
+  id, wa_id AS waId, chat_jid AS chatJid, from_me AS fromMeRaw, sender_name AS senderName,
+  text, created_at AS createdAt, category, media_url AS mediaUrl, media_mime AS mediaMime,
+  view_once AS viewOnceRaw, receipt_status AS receiptStatus, deleted_by_sender AS deletedBySenderRaw,
+  quoted_wa_id AS quotedWaId, quoted_text AS quotedText, quoted_sender AS quotedSender,
+  reactions_json AS reactionsJson
+`;
+
+export function listMessages(chatJid: string, limit = 200): MessageRow[] {
+  const rows = db.prepare(`
+    SELECT ${messageSelectCols}
+    FROM messages WHERE chat_jid = ? ORDER BY created_at DESC, id DESC LIMIT ?
+  `).all(chatJid, limit) as RawMessageRow[];
+  return rows.reverse().map(mapMessageRow);
+}
+
+export function getMessageByWaId(waId: string): MessageRow | null {
+  if (!waId) return null;
+  const row = db.prepare(`SELECT ${messageSelectCols} FROM messages WHERE wa_id = ?`).get(waId) as RawMessageRow | undefined;
+  return row ? mapMessageRow(row) : null;
 }
 
 export function recentContext(chatJid: string, limit: number): MessageRow[] {
@@ -478,6 +579,9 @@ export type IncomingMessage = {
   mediaMime?: string;
   viewOnce?: boolean;
   receiptStatus?: number;
+  quotedWaId?: string;
+  quotedText?: string;
+  quotedSender?: string;
 };
 
 export function saveMessage(input: IncomingMessage): MessageRow | null {
@@ -493,9 +597,12 @@ export function saveMessage(input: IncomingMessage): MessageRow | null {
     : (input.altJid || existingByContact?.altJid || null);
 
   const initialReceipt = input.receiptStatus ?? (input.fromMe ? 2 : 0);
+  const quotedWaId = input.quotedWaId ?? "";
+  const quotedText = (input.quotedText ?? "").slice(0, 300);
+  const quotedSender = (input.quotedSender ?? "").slice(0, 80);
   const insert = db.prepare(`
-    INSERT OR IGNORE INTO messages (wa_id, chat_jid, from_me, sender_name, text, created_at, category, media_url, media_mime, view_once, receipt_status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT OR IGNORE INTO messages (wa_id, chat_jid, from_me, sender_name, text, created_at, category, media_url, media_mime, view_once, receipt_status, quoted_wa_id, quoted_text, quoted_sender, reactions_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
   `).run(
     input.waId,
     canonicalJid,
@@ -507,7 +614,10 @@ export function saveMessage(input: IncomingMessage): MessageRow | null {
     input.mediaUrl ?? "",
     input.mediaMime ?? "",
     input.viewOnce ? 1 : 0,
-    initialReceipt
+    initialReceipt,
+    quotedWaId,
+    quotedText,
+    quotedSender
   );
   if (insert.changes === 0) return null;
 
@@ -537,11 +647,44 @@ export function saveMessage(input: IncomingMessage): MessageRow | null {
     mediaMime: input.mediaMime ?? "",
     viewOnce: Boolean(input.viewOnce),
     receiptStatus: initialReceipt,
-    deletedBySender: false
+    deletedBySender: false,
+    quotedWaId,
+    quotedText,
+    quotedSender,
+    reactions: {}
   };
   broadcast("message", row);
   broadcast("chats", listChats());
   return row;
+}
+
+export function setMessageReaction(waId: string, reactor: string, emoji: string): MessageRow | null {
+  if (!waId || !reactor) return null;
+  const existing = db.prepare("SELECT chat_jid AS chatJid, reactions_json AS reactionsJson FROM messages WHERE wa_id = ?").get(waId) as { chatJid: string; reactionsJson: string } | undefined;
+  if (!existing) return null;
+  const reactions = parseReactions(existing.reactionsJson);
+  const cleanEmoji = emoji.trim().slice(0, 16);
+  if (cleanEmoji) reactions[reactor] = cleanEmoji;
+  else delete reactions[reactor];
+  db.prepare("UPDATE messages SET reactions_json = ? WHERE wa_id = ?").run(JSON.stringify(reactions), waId);
+  broadcast("reaction", { waId, chatJid: existing.chatJid, reactions });
+  return getMessageByWaId(waId);
+}
+
+export function saveRawWaMessage(waId: string, messageJson: string): void {
+  if (!waId || !messageJson) return;
+  db.prepare(`
+    INSERT INTO wa_message_store (wa_id, message_json, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(wa_id) DO UPDATE SET message_json = excluded.message_json, updated_at = excluded.updated_at
+  `).run(waId, messageJson, Date.now());
+  db.prepare("DELETE FROM wa_message_store WHERE wa_id NOT IN (SELECT wa_id FROM wa_message_store ORDER BY updated_at DESC LIMIT 1500)").run();
+}
+
+export function getRawWaMessageJson(waId: string): string | null {
+  if (!waId) return null;
+  const row = db.prepare("SELECT message_json AS messageJson FROM wa_message_store WHERE wa_id = ?").get(waId) as { messageJson: string } | undefined;
+  return row?.messageJson ?? null;
 }
 
 export function updateMessageReceiptStatus(waId: string, status: number): boolean {
@@ -600,6 +743,38 @@ export function clearChat(jid: string): void {
   db.prepare("DELETE FROM chats WHERE jid = ?").run(jid);
   broadcast("chats", listChats());
   broadcast("drafts", listDrafts());
+}
+
+export function listStickers(): StickerRow[] {
+  const accountId = currentAccountId();
+  const rows = db.prepare("SELECT id, filename, tag, created_at AS createdAt FROM stickers ORDER BY id DESC LIMIT 100").all() as Array<{ id: number; filename: string; tag: string; createdAt: number }>;
+  return rows.map((row) => ({
+    ...row,
+    url: `/api/stickers/${encodeURIComponent(accountId)}/${encodeURIComponent(row.filename)}`
+  }));
+}
+
+export function getSticker(id: number): StickerRow | null {
+  const accountId = currentAccountId();
+  const row = db.prepare("SELECT id, filename, tag, created_at AS createdAt FROM stickers WHERE id = ?").get(id) as { id: number; filename: string; tag: string; createdAt: number } | undefined;
+  if (!row) return null;
+  return {
+    ...row,
+    url: `/api/stickers/${encodeURIComponent(accountId)}/${encodeURIComponent(row.filename)}`
+  };
+}
+
+export function addSticker(filename: string, tag: string): StickerRow {
+  const cleanTag = tag.trim().slice(0, 60) || "umum";
+  const result = db.prepare("INSERT INTO stickers (filename, tag, created_at) VALUES (?, ?, ?)").run(filename, cleanTag, Date.now());
+  return getSticker(Number(result.lastInsertRowid)) as StickerRow;
+}
+
+export function deleteSticker(id: number): StickerRow | null {
+  const existing = getSticker(id);
+  if (!existing) return null;
+  db.prepare("DELETE FROM stickers WHERE id = ?").run(id);
+  return existing;
 }
 
 export function createDraft(input: Omit<DraftRow, "id" | "status" | "createdAt">): DraftRow {

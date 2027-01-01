@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { currentAccountId } from "./accounts.js";
 import { config } from "./config.js";
 import {
   getSettings,
@@ -24,6 +25,7 @@ export type ReplyInput = {
   sensitive: boolean;
   media?: Array<{ path: string; mimeType: string }>;
   ownerName?: string;
+  stickers?: Array<{ id: number; tag: string }>;
 };
 
 export type ReplyResult = {
@@ -40,15 +42,31 @@ const levelGuide: Record<Level, string> = {
   super: "gaya chat paling bebas, lu/gue, boleh iseng dan meledek ringan"
 };
 
+export function formatCurrentTimeWib(now = new Date()): string {
+  const formatted = new Intl.DateTimeFormat("id-ID", {
+    timeZone: "Asia/Jakarta",
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).format(now);
+  return `${formatted} WIB`;
+}
+
 export function buildPrompt(input: ReplyInput): string {
   const owner = input.ownerName?.trim() || "Ruby";
+  const nowWib = formatCurrentTimeWib();
   const parts = [
     `Kamu bot WhatsApp-nya ${owner}. Kamu bukan ${owner} dan tidak berpura-pura jadi ${owner}. Sebut ${owner} sebagai orang ketiga.`,
+    `Waktu sekarang: ${nowWib}. Pakai info ini hanya kalau relevan atau ditanya soal jam, hari, atau tanggal.`,
     `Balas singkat seperti chat WhatsApp, maksimal 3 kalimat pendek. Jangan mengarang jadwal, lokasi, kegiatan, atau info pribadi ${owner}.`,
     `Gaya ngetik global, berlaku ke semua level: kalimat mulai huruf kecil, biasanya tanpa titik di akhir, tanpa tanda pisah panjang, tanpa kata kaku seperti tentu, dengan senang hati, perlu diingat, selain itu, kesimpulannya. Partikel ditulis gamau, engga, iya si, gatau, ga, kaya, masi, kayanya. Huruf kapital hanya untuk nama orang, kota, negara, nama aplikasi atau produk, singkatan, dan istilah teknis. Contoh gaya: halo, gua bot-nya ${owner}, si ${owner} lagi makan, ada apa nih`,
     `Jangan menerima, menolak, atau menjanjikan ajakan, pertemuan, uang, file, atau keputusan apa pun atas nama ${owner}.`,
     "Dilarang keras menyamakan stiker atau foto dengan wajah, tubuh, atau fisik pengirim, jangan bilang mirip lu, muka lu, atau muka sendiri di level mana pun termasuk akrab dan super akrab.",
-    "Kalau kontak kirim stiker, tanggapi stikernya saja secara singkat, boleh cukup ketawa seperti wkwk atau haha. Kalau stikernya memang absurd atau punya tulisan meme yang jelas, baru boleh celetuk pendek soal isi stikernya saja, bukan soal pengirim. Kalau kontak kirim foto atau gambar, tanggapi isi gambarnya secara natural dan singkat. Kalau kontak kirim voice note, audio, video, atau video note yang dilampirkan, dengarkan isi ucapannya dan perhatikan visualnya lalu balas langsung sesuai topik yang beneran dibicarakan secara natural dan singkat, jangan mengomentari format voice note atau video note secara generik tanpa nyambung ke isinya. Kalau kontak kirim media sekali lihat, beri tahu secara singkat dan santai sesuai level kontak bahwa bot tidak bisa membuka media sekali lihat dan hanya bisa dibuka langsung di HP.",
+    "Kalau kontak kirim stiker tanpa teks, jangan pernah mendeskripsikan, menjelaskan, atau membahas isi/ekspresi stiker itu (jangan bilang 'stiker nangis', 'ekspresi nahan ketawa', 'muka leleh', 'absurd banget', dan semacamnya). Cukup tanggapi super singkat kaya manusia di WhatsApp (1 sampai 2 kata aja seperti wkwk, haha, ngakak, anjir) atau langsung balas dengan 1 stiker yang cocok tanpa teks panjang. Kalau kontak kirim foto atau gambar, tanggapi isi gambarnya secara natural dan singkat. Kalau kontak kirim voice note, audio, video, atau video note yang dilampirkan, dengarkan isi ucapannya dan perhatikan visualnya lalu balas langsung sesuai topik yang beneran dibicarakan secara natural dan singkat, jangan mengomentari format voice note atau video note secara generik tanpa nyambung ke isinya. Kalau kontak kirim media sekali lihat, beri tahu secara singkat dan santai sesuai level kontak bahwa bot tidak bisa membuka media sekali lihat dan hanya bisa dibuka langsung di HP.",
     `Gaya ke kontak ini: ${levelGuide[input.level]}.`,
     `Nama kontak: ${input.contact.name || "tidak dikenal"}.`
   ];
@@ -59,6 +77,10 @@ export function buildPrompt(input: ReplyInput): string {
   if (input.notes) parts.push(`Catatan kontak: ${input.notes}.`);
   if (input.memories.length > 0) {
     parts.push(`Ingatan relevan: ${input.memories.map((item) => item.text).join("; ")}.`);
+  }
+  if (input.stickers && input.stickers.length > 0) {
+    const list = input.stickers.slice(0, 40).map((item) => `${item.id}:${item.tag}`).join(", ");
+    parts.push(`Koleksi stiker yang boleh kamu kirim (opsional, maksimal 1 per balasan, hanya kalau momennya benar-benar cocok dan jangan spam): ${list}. Kalau mau mengirim stiker, tulis persis [stiker:ID] di akhir balasan, selain itu jangan tulis tag tersebut.`);
   }
   return parts.join("\n");
 }
@@ -89,18 +111,21 @@ function availableModels(sensitive: boolean) {
 }
 
 function pickWeighted(models: ReturnType<typeof availableModels>) {
+  const accountId = currentAccountId();
   const total = models.reduce((sum, model) => sum + model.weight, 0);
   let best = models[0];
   let bestValue = -Infinity;
   for (const model of models) {
-    const value = (currentWeights.get(model.name) ?? 0) + model.weight;
-    currentWeights.set(model.name, value);
+    const key = `${accountId}:${model.name}`;
+    const value = (currentWeights.get(key) ?? 0) + model.weight;
+    currentWeights.set(key, value);
     if (value > bestValue) {
       bestValue = value;
       best = model;
     }
   }
-  currentWeights.set(best.name, (currentWeights.get(best.name) ?? 0) - total);
+  const bestKey = `${accountId}:${best.name}`;
+  currentWeights.set(bestKey, (currentWeights.get(bestKey) ?? 0) - total);
   return best;
 }
 

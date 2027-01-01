@@ -230,6 +230,17 @@ CREATE TABLE IF NOT EXISTS simulator_examples (
   message TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wa_message_store (
+  wa_id TEXT PRIMARY KEY,
+  message_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stickers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  filename TEXT NOT NULL UNIQUE,
+  tag TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 `);
   ensureColumnOn(database, "chats", "contact_id", "INTEGER");
   ensureColumnOn(database, "chats", "archived", "INTEGER NOT NULL DEFAULT 0");
@@ -240,6 +251,10 @@ CREATE TABLE IF NOT EXISTS simulator_examples (
   ensureColumnOn(database, "messages", "view_once", "INTEGER NOT NULL DEFAULT 0");
   ensureColumnOn(database, "messages", "receipt_status", "INTEGER NOT NULL DEFAULT 0");
   ensureColumnOn(database, "messages", "deleted_by_sender", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumnOn(database, "messages", "quoted_wa_id", "TEXT NOT NULL DEFAULT ''");
+  ensureColumnOn(database, "messages", "quoted_text", "TEXT NOT NULL DEFAULT ''");
+  ensureColumnOn(database, "messages", "quoted_sender", "TEXT NOT NULL DEFAULT ''");
+  ensureColumnOn(database, "messages", "reactions_json", "TEXT NOT NULL DEFAULT '{}'");
   database.prepare("UPDATE contacts SET mode = 'auto' WHERE mode = 'draft'").run();
   const dupContacts = database.prepare("SELECT contact_id AS contactId FROM chats WHERE contact_id IS NOT NULL GROUP BY contact_id HAVING COUNT(*) > 1").all() as Array<{ contactId: number }>;
   for (const dup of dupContacts) {

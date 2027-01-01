@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Boom } from "@hapi/boom";
 import makeWASocket, {
+  BufferJSON,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
@@ -16,8 +17,20 @@ import makeWASocket, {
 import pino from "pino";
 import QRCode from "qrcode";
 import { accountDir, currentAccountId, getAccount, listAccounts, runWithAccount, setAccountAvatar } from "./accounts.js";
-import { noteManualReply, queueIncoming, setSender } from "./bot.js";
-import { addLog, getSettings, markMessageDeletedBySender, saveMessage, updateContact, updateMessageReceiptStatus, type ContactRow } from "./db.js";
+import { queueIncoming, setSender } from "./bot.js";
+import {
+  addLog,
+  getMessageByWaId,
+  getRawWaMessageJson,
+  getSettings,
+  markMessageDeletedBySender,
+  saveMessage,
+  saveRawWaMessage,
+  setMessageReaction,
+  updateContact,
+  updateMessageReceiptStatus,
+  type ContactRow
+} from "./db.js";
 import { broadcast } from "./events.js";
 
 export type ConnectionState = "disconnected" | "starting" | "qr" | "connecting" | "open" | "closed" | "logged_out";
@@ -69,6 +82,69 @@ function ensureState(accountId: string): AccountSocketState {
 
 function normalizePresenceJid(raw: string): string {
   return raw.replace(/:\d+@/, "@");
+}
+
+function storeRawMessage(accountId: string, waId: string, message: WAMessage["message"]): void {
+  if (!waId || !message) return;
+  try {
+    const serialized = JSON.stringify(message, BufferJSON.replacer);
+    runWithAccount(accountId, () => {
+      saveRawWaMessage(waId, serialized);
+    });
+  } catch {}
+}
+
+function loadRawMessage(accountId: string, waId: string): WAMessage["message"] | undefined {
+  if (!waId) return undefined;
+  try {
+    const raw = runWithAccount(accountId, () => getRawWaMessageJson(waId));
+    if (!raw) return undefined;
+    return JSON.parse(raw, BufferJSON.reviver) as WAMessage["message"];
+  } catch {
+    return undefined;
+  }
+}
+
+function extractContextInfo(message: WAMessage) {
+  const content = normalizeMessageContent(message.message);
+  if (!content) return null;
+  return (
+    content.extendedTextMessage?.contextInfo ??
+    content.imageMessage?.contextInfo ??
+    content.videoMessage?.contextInfo ??
+    content.ptvMessage?.contextInfo ??
+    content.audioMessage?.contextInfo ??
+    content.stickerMessage?.contextInfo ??
+    content.documentMessage?.contextInfo ??
+    null
+  );
+}
+
+function extractQuotedTextFromProto(quoted: WAMessage["message"] | null | undefined): string {
+  const inner = normalizeMessageContent(quoted);
+  if (!inner) return "";
+  if (inner.conversation) return inner.conversation;
+  if (inner.extendedTextMessage?.text) return inner.extendedTextMessage.text;
+  if (inner.imageMessage) return inner.imageMessage.caption ? `[gambar] ${inner.imageMessage.caption}` : "[gambar]";
+  if (inner.ptvMessage) return "[video note]";
+  if (inner.videoMessage) return inner.videoMessage.caption ? `[video] ${inner.videoMessage.caption}` : "[video]";
+  if (inner.audioMessage) return inner.audioMessage.ptt ? "[voice note]" : "[audio]";
+  if (inner.stickerMessage) return "[stiker]";
+  if (inner.documentMessage) return inner.documentMessage.fileName ? `[dokumen] ${inner.documentMessage.fileName}` : "[dokumen]";
+  return "";
+}
+
+function extractQuotedInfo(message: WAMessage, owner: string, fallbackName: string): { quotedWaId: string; quotedText: string; quotedSender: string } {
+  const ctx = extractContextInfo(message);
+  if (!ctx?.stanzaId) return { quotedWaId: "", quotedText: "", quotedSender: "" };
+  const quotedWaId = ctx.stanzaId;
+  const fromDb = getMessageByWaId(quotedWaId);
+  const protoText = extractQuotedTextFromProto(ctx.quotedMessage as WAMessage["message"] | undefined);
+  const quotedText = (protoText || fromDb?.text || "").slice(0, 300);
+  const quotedSender = fromDb
+    ? (fromDb.fromMe ? owner : (fromDb.senderName || fallbackName))
+    : (ctx.participant ? fallbackName : "");
+  return { quotedWaId, quotedText, quotedSender };
 }
 
 function linkPresenceAliases(entry: AccountSocketState, rawJids: string[]): void {
@@ -326,6 +402,8 @@ async function handleMessage(accountId: string, socket: WASocket, message: WAMes
   const text = extractText(message, viewOnce);
   const timestamp = Number(message.messageTimestamp ?? Math.floor(Date.now() / 1000)) * 1000;
   const waId = message.key.id ?? `${jid}-${timestamp}-${text}`;
+  if (message.message) storeRawMessage(accountId, waId, message.message);
+  const quoted = extractQuotedInfo(message, owner, fallbackName);
   const savedMedia = await saveMedia(accountId, socket, message, viewOnce);
 
   const saved = saveMessage({
@@ -339,12 +417,14 @@ async function handleMessage(accountId: string, socket: WASocket, message: WAMes
     createdAt: timestamp,
     mediaUrl: savedMedia.mediaUrl,
     mediaMime: savedMedia.mimeType,
-    viewOnce
+    viewOnce,
+    quotedWaId: quoted.quotedWaId,
+    quotedText: quoted.quotedText,
+    quotedSender: quoted.quotedSender
   });
   if (!saved) return;
 
   if (fromMe) {
-    noteManualReply(jid, altJid);
     return;
   }
   const entry = ensureState(accountId);
@@ -425,14 +505,32 @@ export async function connectAccount(accountId: string): Promise<void> {
       logger: pino({ level: "silent" }),
       browser: [`Bot WhatsApp ${account.label}`, "Chrome", "1.0.0"],
       markOnlineOnConnect: false,
-      syncFullHistory: false
+      syncFullHistory: false,
+      getMessage: async (key) => {
+        if (!key.id) return undefined;
+        return loadRawMessage(accountId, key.id) ?? undefined;
+      }
     });
     entry.socket = sock;
 
     setSender(accountId, {
-      sendText: async (jid, text) => {
+      sendText: async (jid, text, quotedWaId) => {
         if (entry.socket !== sock) throw new Error("koneksi WhatsApp belum siap");
-        const sent = await sock.sendMessage(jid, { text });
+        let options: { quoted?: WAMessage } | undefined;
+        if (quotedWaId) {
+          const quotedMsg = runWithAccount(accountId, () => getMessageByWaId(quotedWaId));
+          const rawProto = loadRawMessage(accountId, quotedWaId);
+          if (quotedMsg && rawProto) {
+            options = {
+              quoted: {
+                key: { remoteJid: quotedMsg.chatJid || jid, id: quotedMsg.waId, fromMe: quotedMsg.fromMe },
+                message: rawProto
+              }
+            };
+          }
+        }
+        const sent = await sock.sendMessage(jid, { text }, options);
+        if (sent?.key?.id && sent.message) storeRawMessage(accountId, sent.key.id, sent.message);
         return sent?.key.id ?? null;
       },
       readMessages: async (jid, waIds) => {
@@ -442,6 +540,21 @@ export async function connectAccount(accountId: string): Promise<void> {
       presence: async (jid, type) => {
         if (entry.socket !== sock) return;
         await sock.sendPresenceUpdate(type, jid);
+      },
+      sendReaction: async (jid, waId, emoji, fromMe) => {
+        if (entry.socket !== sock) throw new Error("koneksi WhatsApp belum siap");
+        await sock.sendMessage(jid, {
+          react: {
+            text: emoji,
+            key: { remoteJid: jid, id: waId, fromMe }
+          }
+        });
+      },
+      sendSticker: async (jid, buffer) => {
+        if (entry.socket !== sock) throw new Error("koneksi WhatsApp belum siap");
+        const sent = await sock.sendMessage(jid, { sticker: buffer });
+        if (sent?.key?.id && sent.message) storeRawMessage(accountId, sent.key.id, sent.message);
+        return sent?.key.id ?? null;
       }
     });
 
@@ -532,6 +645,20 @@ export async function connectAccount(accountId: string): Promise<void> {
           if (!waId || !receipt) continue;
           const status = receipt.readTimestamp || receipt.playedTimestamp ? 4 : receipt.receiptTimestamp ? 3 : 0;
           if (status >= 2) updateMessageReceiptStatus(waId, status);
+        }
+      });
+    });
+    sock.ev.on("messages.reaction", (items) => {
+      void runWithAccount(accountId, async () => {
+        for (const item of items) {
+          const targetWaId = item.key?.id;
+          if (!targetWaId) continue;
+          const reaction = item.reaction;
+          const reactor = reaction?.key?.fromMe
+            ? "me"
+            : normalizePresenceJid(reaction?.key?.participant || reaction?.key?.remoteJid || "other");
+          const emoji = String(reaction?.text ?? "");
+          setMessageReaction(targetWaId, reactor, emoji);
         }
       });
     });

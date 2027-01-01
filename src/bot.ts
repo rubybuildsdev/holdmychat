@@ -1,11 +1,16 @@
-import { currentAccountId, getAccount, runWithAccount } from "./accounts.js";
+import fs from "node:fs";
+import path from "node:path";
+import { accountDir, currentAccountId, getAccount, runWithAccount } from "./accounts.js";
 import { classifyMessage } from "./decision.js";
 import {
   addLog,
   ensureContactForChat,
+  getMessageByWaId,
   getRubyStatus,
   getSettings,
+  getSticker,
   isBotEnabled,
+  listStickers,
   phoneFromJid,
   recentContext,
   recordRequest,
@@ -13,20 +18,26 @@ import {
   requestCounts,
   saveMessage,
   setBotEnabled,
+  setMessageReaction,
   setRubyStatus,
   updateContact,
-  type ContactRow
+  type ContactRow,
+  type MessageRow
 } from "./db.js";
 import { generateReply, isLowQuota, quotaWarning } from "./gemini.js";
 import { learnFromMessage } from "./learning.js";
 
 export type Sender = {
-  sendText: (jid: string, text: string) => Promise<string | null>;
+  sendText: (jid: string, text: string, quotedWaId?: string | null) => Promise<string | null>;
   readMessages: (jid: string, waIds: string[]) => Promise<void>;
   presence: (jid: string, type: "composing" | "paused" | "available") => Promise<void>;
+  sendReaction?: (jid: string, waId: string, emoji: string, fromMe: boolean) => Promise<void>;
+  sendSticker?: (jid: string, buffer: Buffer) => Promise<string | null>;
 };
 
 const senders = new Map<string, Sender>();
+const lastStickerSentAt = new Map<string, number>();
+const STICKER_COOLDOWN_MS = 3 * 60_000;
 export const testSent: Array<{ accountId: string; jid: string; text: string; at: number }> = [];
 
 export function setSender(accountId: string, next: Sender | null): void {
@@ -71,19 +82,27 @@ function sleep(ms: number): Promise<void> {
 
 export function splitBubbles(text: string, enabled: boolean): string[] {
   const clean = text.trim();
-  if (!enabled || clean.length <= 180) return [clean];
-  const sentences = clean.match(/[^.!?\n]+[.!?]?/g)?.map((item) => item.trim()).filter(Boolean) ?? [clean];
+  if (!enabled) return [clean];
+  const lines = clean.split(/\n+/).map((item) => item.trim()).filter(Boolean);
+  if (lines.length <= 1 && clean.length <= 180) return [clean];
   const bubbles: string[] = [];
-  let current = "";
-  for (const sentence of sentences) {
-    if (current && `${current} ${sentence}`.length > 180) {
-      bubbles.push(current);
-      current = sentence;
-    } else {
-      current = current ? `${current} ${sentence}` : sentence;
+  for (const line of lines) {
+    if (line.length <= 180) {
+      bubbles.push(line);
+      continue;
     }
+    const sentences = line.match(/[^.!?]+[.!?]?/g)?.map((item) => item.trim()).filter(Boolean) ?? [line];
+    let current = "";
+    for (const sentence of sentences) {
+      if (current && `${current} ${sentence}`.length > 180) {
+        bubbles.push(current);
+        current = sentence;
+      } else {
+        current = current ? `${current} ${sentence}` : sentence;
+      }
+    }
+    if (current) bubbles.push(current);
   }
-  if (current) bubbles.push(current);
   return bubbles.slice(0, 4);
 }
 
@@ -108,12 +127,14 @@ export async function sendReply(jid: string, text: string, contactName: string):
   }
 }
 
-export async function sendAdminMessage(jid: string, text: string, contactName: string): Promise<void> {
+export async function sendAdminMessage(jid: string, text: string, contactName: string, quotedWaId?: string | null): Promise<void> {
   const sender = activeSender();
   if (!sender) throw new Error("koneksi WhatsApp belum siap buat mengirim");
   const clean = text.trim();
   if (!clean) throw new Error("pesan masih kosong");
-  const waId = await sender.sendText(jid, clean);
+  const target = quotedWaId ? getMessageByWaId(quotedWaId) : null;
+  const owner = getAccount(currentAccountId())?.ownerName || "Ruby";
+  const waId = await sender.sendText(jid, clean, target?.waId ?? null);
   saveMessage({
     waId: waId ?? `admin-${Date.now()}-${Math.random()}`,
     chatJid: jid,
@@ -123,9 +144,21 @@ export async function sendAdminMessage(jid: string, text: string, contactName: s
     senderName: "admin",
     text: clean,
     createdAt: Date.now(),
-    category: "admin"
+    category: "admin",
+    quotedWaId: target?.waId ?? "",
+    quotedText: target?.text ?? "",
+    quotedSender: target ? (target.fromMe ? owner : (target.senderName || contactName)) : ""
   });
-  noteManualReply(jid, null);
+}
+
+export async function sendAdminReaction(jid: string, waId: string, emoji: string): Promise<MessageRow | null> {
+  const sender = activeSender();
+  if (!sender || !sender.sendReaction) throw new Error("koneksi WhatsApp belum siap buat reaksi");
+  const target = getMessageByWaId(waId);
+  if (!target) throw new Error("pesan tidak ditemukan");
+  const clean = emoji.trim().slice(0, 16);
+  await sender.sendReaction(target.chatJid || jid, target.waId, clean, target.fromMe);
+  return setMessageReaction(target.waId, "me", clean);
 }
 
 function isAdmin(jid: string, altJid: string | null, contactPhone?: string): boolean {
@@ -203,9 +236,14 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
         return;
       }
     }
-    if (settings.manualPauseMinutes > 0 && contact.pauseUntil > Date.now()) {
-      addLog("info", `bot jeda di kontak ${contact.name} karena ${owner} lagi balas manual`);
-      return;
+    if (!admin && settings.replyScope === "except") {
+      const candidatePhones = [contact.phone, phoneFromJid(batch.jid), phoneFromJid(batch.altJid)].filter(Boolean);
+      const excludedByContact = settings.replyExcludedContactIds.includes(contact.id);
+      const excludedByPhone = candidatePhones.some((phone) => settings.replyExcludedPhones.includes(phone));
+      if (excludedByContact || excludedByPhone) {
+        addLog("info", `chat dari ${contact.name} ga dibalas, masuk daftar kecuali`);
+        return;
+      }
     }
 
     const decision = classifyMessage(incoming);
@@ -243,6 +281,10 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
     }
 
     const history = recentContext(batch.jid, settings.contextMessages).filter((message) => !batch.waIds.includes(message.waId));
+    const canSendSticker = Date.now() - (lastStickerSentAt.get(key) ?? 0) >= STICKER_COOLDOWN_MS;
+    const isJustLaugh = /^(wkwk+|haha+|hihi+|ngakak|lmao|lol|anjir+|jir+|\s)+$/i.test(incoming.trim());
+    const allowSticker = canSendSticker && !isJustLaugh;
+    const stickers = allowSticker ? listStickers() : [];
     const result = await generateReply({
       contact,
       level: contact.level,
@@ -255,11 +297,16 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
       memories: relevantMemories(contact.id, incoming),
       category: decision.category,
       sensitive: false,
-      media: batch.media
+      media: batch.media,
+      stickers: stickers.map((item) => ({ id: item.id, tag: item.tag }))
     });
     recordRequest(batch.jid, admin, result.model);
     const warning = quotaWarning();
     if (warning) addLog("error", warning);
+
+    const stickerMatch = result.text.match(/\[stiker:(\d+)\]/i);
+    const stickerId = stickerMatch ? Number(stickerMatch[1]) : null;
+    const cleanText = result.text.replace(/\[stiker:\d+\]/gi, "").trim();
 
     const min = Math.max(0, settings.replyDelayMinMs);
     const max = Math.max(min, settings.replyDelayMaxMs);
@@ -272,7 +319,36 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
       await sender.presence(batch.jid, "composing").catch(() => {});
     }
     await sleep(delay);
-    await sendReply(batch.jid, result.text, contact.name);
+    if (cleanText) {
+      await sendReply(batch.jid, cleanText, contact.name);
+    }
+    if (allowSticker && stickerId && sender?.sendSticker) {
+      const sticker = getSticker(stickerId);
+      if (sticker) {
+        const stickerPath = path.join(accountDir(currentAccountId()), "stickers", sticker.filename);
+        if (fs.existsSync(stickerPath)) {
+          try {
+            const buffer = fs.readFileSync(stickerPath);
+            const waId = await sender.sendSticker(batch.jid, buffer);
+            lastStickerSentAt.set(key, Date.now());
+            saveMessage({
+              waId: waId ?? `stk-${Date.now()}-${Math.random()}`,
+              chatJid: batch.jid,
+              altJid: null,
+              chatName: contact.name,
+              fromMe: true,
+              senderName: `bot ${owner}`,
+              text: "[stiker]",
+              createdAt: Date.now(),
+              mediaUrl: sticker.url,
+              mediaMime: "image/webp"
+            });
+          } catch (error) {
+            addLog("error", `gagal kirim stiker otomatis: ${error instanceof Error ? error.message : "error tidak dikenal"}`);
+          }
+        }
+      }
+    }
     if (sender && settings.typingIndicator) {
       await sender.presence(batch.jid, "paused").catch(() => {});
     }
@@ -318,11 +394,4 @@ export function queueIncoming(input: { jid: string; altJid: string | null; name:
     }, Math.max(0, settings.mergeWindowMs))
   };
   pending.set(key, batch);
-}
-
-export function noteManualReply(jid: string, altJid: string | null): void {
-  const settings = getSettings();
-  if (settings.manualPauseMinutes <= 0) return;
-  const contact: ContactRow = ensureContactForChat(jid, altJid, "");
-  updateContact(contact.id, { pauseUntil: Date.now() + settings.manualPauseMinutes * 60_000 });
 }
