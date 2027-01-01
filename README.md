@@ -1,6 +1,6 @@
-# Bot WhatsApp AI
+# HoldMyChat
 
-Bot AI lokal buat membalas chat WhatsApp pribadi dari laptop atau PC. Jalan pakai Node.js dan dashboard web, mendukung banyak akun dalam satu aplikasi (misal akun utama buat harian dan akun kedua buat OTP, bisnis, atau testing). Bot mengaku terus terang sebagai bot milik pemilik akun dan menyebut pemiliknya sebagai orang ketiga. Untuk ajakan atau keputusan penting, bot tidak menerima atau menolak atas nama pemilik.
+Wakil balas WhatsApp lokal berbasis Gemini yang jalan di laptop atau PC lewat Node.js dan dashboard web. Mendukung banyak akun dalam satu aplikasi (misal akun utama buat harian dan akun kedua buat OTP, bisnis, atau testing). HoldMyChat mengaku terus terang sebagai bot milik pemilik akun dan menyebut pemiliknya sebagai orang ketiga. Untuk ajakan atau keputusan penting, bot tidak menerima atau menolak atas nama pemilik.
 
 ## Fitur
 

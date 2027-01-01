@@ -635,7 +635,7 @@ function renderAccounts() {
   const active = accounts.find((item) => item.id === ui.accountId) || accounts[0];
   const owner = (active && active.ownerName) || "Pemilik";
   const titleEl = el("brandTitle");
-  if (titleEl) titleEl.textContent = "Bot WhatsApp " + owner;
+  if (titleEl) titleEl.textContent = "HoldMyChat";
   box.innerHTML = accounts.map((acc) => `
     <button type="button" class="account-pill ${acc.id === ui.accountId ? "active" : ""}" data-action="account-switch" data-id="${esc(acc.id)}">
       ${accountAvatarHtml(acc)}

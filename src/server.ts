@@ -105,7 +105,7 @@ async function readJson(request: http.IncomingMessage): Promise<Record<string, u
 
 function sessionToken(request: http.IncomingMessage): string {
   const cookie = request.headers.cookie ?? "";
-  const match = cookie.match(/ruby_wa_session=([a-f0-9]+)/);
+  const match = cookie.match(/holdmychat_session=([a-f0-9]+)/);
   return match?.[1] ?? "";
 }
 
@@ -235,7 +235,7 @@ export function startServer(): http.Server {
           sessions.add(token);
           response.writeHead(200, {
             "content-type": "application/json; charset=utf-8",
-            "set-cookie": `ruby_wa_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`
+            "set-cookie": `holdmychat_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`
           });
           response.end(JSON.stringify({ ok: true }));
           return;
@@ -372,7 +372,7 @@ export function startServer(): http.Server {
           sessions.delete(sessionToken(request));
           response.writeHead(200, {
             "content-type": "application/json; charset=utf-8",
-            "set-cookie": "ruby_wa_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+            "set-cookie": "holdmychat_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
           });
           response.end(JSON.stringify({ ok: true }));
           return;
@@ -664,7 +664,7 @@ export function startServer(): http.Server {
           const data = JSON.stringify(createBackupData(), null, 2);
           response.writeHead(200, {
             "content-type": "application/json; charset=utf-8",
-            "content-disposition": `attachment; filename=ruby-whatsapp-bot-${currentAccountId()}-backup.json`
+            "content-disposition": `attachment; filename=holdmychat-${currentAccountId()}-backup.json`
           });
           response.end(data);
           return;
