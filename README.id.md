@@ -3,7 +3,10 @@
 [English](README.md) | [Bahasa Indonesia](README.id.md)
 
 
-![Preview dashboard HoldMyChat](docs/preview.png)
+<p align="center">
+  <img src="docs/preview-desktop.png" alt="Dashboard HoldMyChat di desktop" width="68%">
+  <img src="docs/preview-mobile.png" alt="Dashboard HoldMyChat di mobile" width="24%">
+</p>
 Wakil balas WhatsApp lokal berbasis Gemini yang jalan di laptop atau PC lewat Node.js dan dashboard web. Mendukung banyak akun dalam satu aplikasi (misal akun utama buat harian dan akun kedua buat OTP, bisnis, atau testing). HoldMyChat mengaku terus terang sebagai bot milik pemilik akun dan menyebut pemiliknya sebagai orang ketiga. Untuk ajakan atau keputusan penting, bot tidak menerima atau menolak atas nama pemilik.
 
 ## Quickstart

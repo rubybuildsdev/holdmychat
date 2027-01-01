@@ -4,7 +4,10 @@
 
 A local WhatsApp stand-in powered by Gemini. It runs on your own machine with Node.js and a web dashboard, supports multiple accounts in one app (for example, a daily personal number and a second number for OTP, business, or testing), and stays honest about being a bot. It refers to the account owner in the third person and does not accept or decline real-world invitations on their behalf.
 
-![HoldMyChat dashboard preview](docs/preview.png)
+<p align="center">
+  <img src="docs/preview-desktop.png" alt="HoldMyChat dashboard on desktop" width="68%">
+  <img src="docs/preview-mobile.png" alt="HoldMyChat dashboard on mobile" width="24%">
+</p>
 
 ## Quickstart
 
