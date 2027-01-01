@@ -146,3 +146,10 @@ export function startBackupScheduler(): void {
   check();
   backupTimer = setInterval(check, 15 * 60_000);
 }
+
+export function stopBackupScheduler(): void {
+  if (backupTimer) {
+    clearInterval(backupTimer);
+    backupTimer = null;
+  }
+}

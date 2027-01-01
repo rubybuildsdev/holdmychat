@@ -2,8 +2,9 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 let failures = 0;
 
 function check(name, condition) {
@@ -92,17 +93,15 @@ try {
   await sendTest(base, { name: "Dimas", phone: "6281111111111", text: "woi lagi apa" });
   await sleep(700);
   let sent = (await api(base, "/api/test-sent")).data.sent;
-  check("chat santai dibalas sebagai bot Ruby", sent.length === 1 && sent[0].text.includes("bot-nya Ruby") && sent[0].text.includes("makan"));
+  check("chat santai dibalas sebagai bot Pemilik", sent.length === 1 && sent[0].text.includes("bot-nya Pemilik") && sent[0].text.includes("makan"));
 
   await sendTest(base, { name: "Dimas", phone: "6281111111111", text: "besok main yuk, jadi ga" });
   await sleep(500);
-  state = (await api(base, "/api/state")).data;
-  check("ajakan ditahan jadi draf", state.drafts.some((draft) => draft.category === "ajakan") && await sentCount(base) === 1);
+  check("ajakan ditahan dan bot diam", await sentCount(base) === 1);
 
   await sendTest(base, { name: "Dimas", phone: "6281111111111", text: "tolong transfer uang sekarang" });
   await sleep(500);
-  state = (await api(base, "/api/state")).data;
-  check("chat sensitif ditahan jadi draf", state.drafts.some((draft) => draft.category === "sensitif") && await sentCount(base) === 1);
+  check("chat sensitif ditahan dan bot diam", await sentCount(base) === 1);
 
   await sendTest(base, { group: true, text: "halo grup" });
   await sleep(300);
@@ -125,15 +124,10 @@ try {
   const dimas = state.contacts.find((contact) => contact.phone === "6281111111111");
   check("pencocokan LID lewat remoteJidAlt", dimas?.lidJid === "123456789@lid" && await sentCount(base) === 2);
 
-  await api(base, "/api/settings", { body: { settings: { globalMode: "draft" } } });
+  await api(base, "/api/settings", { body: { settings: { globalMode: "off" } } });
   await sendTest(base, { name: "Dimas", phone: "6281111111111", text: "lagi ngapain" });
   await sleep(700);
-  state = (await api(base, "/api/state")).data;
-  const draft = state.drafts.find((item) => item.category === "info" || item.category === "santai");
-  check("mode draf membuat draf", Boolean(draft) && await sentCount(base) === 2);
-  await api(base, `/api/drafts/${draft.id}/approve`, { body: { text: draft.draftText } });
-  await sleep(300);
-  check("draf disetujui terkirim", await sentCount(base) === 3);
+  check("mode global off membuat bot diam", await sentCount(base) === 2);
   await api(base, "/api/settings", { body: { settings: { globalMode: "auto", mergeWindowMs: 350 } } });
 
   const beforeMerge = await sentCount(base);
@@ -235,8 +229,12 @@ try {
   check("PIN benar bisa masuk", login.status === 200 && authenticated.status === 200);
 } finally {
   server.child.kill();
-  fs.rmSync(dataDir, { recursive: true, force: true });
-  fs.rmSync(dataDir2, { recursive: true, force: true });
+  await new Promise((resolve) => {
+    server.child.once("exit", resolve);
+    setTimeout(resolve, 1500);
+  });
+  try { fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
+  try { fs.rmSync(dataDir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
 }
 
 if (failures > 0) {

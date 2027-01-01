@@ -293,6 +293,18 @@ export function closeAccountDb(accountId: string): void {
   }
 }
 
+export function closeAllDbs(): void {
+  for (const [id, database] of accountDbs.entries()) {
+    try {
+      database.close();
+    } catch {}
+    accountDbs.delete(id);
+  }
+  try {
+    globalDb.close();
+  } catch {}
+}
+
 export function currentAccountId(): string {
   return accountContext.getStore() ?? "utama";
 }

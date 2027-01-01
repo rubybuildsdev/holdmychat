@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type Database from "better-sqlite3";
 import {
+  accountDir,
   currentAccountId,
   deleteGlobalSetting,
   getAccountDb,
@@ -20,7 +23,7 @@ export const db: Database.Database = new Proxy({} as Database.Database, {
 });
 
 export type Level = "negative" | "stranger" | "kenalan" | "akrab" | "super";
-export type ContactMode = "auto" | "draft" | "off" | "block";
+export type ContactMode = "auto" | "off" | "block";
 
 export type ModelSetting = {
   name: string;
@@ -31,7 +34,7 @@ export type ModelSetting = {
 };
 
 export type AppSettings = {
-  globalMode: "auto" | "draft" | "off";
+  globalMode: "auto" | "off";
   replyScope: "everyone" | "selected" | "except";
   replyAllowedContactIds: number[];
   replyAllowedPhones: string[];
@@ -46,14 +49,14 @@ export type AppSettings = {
   writingStyle: "casual" | "friendly" | "formal" | "custom";
   customStylePrompt: string;
   timezone: string;
-  holdBehavior: "draft" | "silent" | "reply";
+  holdBehavior: "silent" | "reply";
   groupMode: "ignore" | "log";
   adminPhone: string;
   contextMessages: number;
   limits: { friendDaily: number; perContactDaily: number; adminDaily: number; totalDaily: number };
   models: ModelSetting[];
   quotaWarnPercents: number[];
-  lowQuotaMode: "normal" | "draft" | "stop" | "selected";
+  lowQuotaMode: "normal" | "stop" | "selected";
   learningEnabled: boolean;
   backupEnabled: boolean;
   backupIntervalHours: number;
@@ -140,19 +143,6 @@ export type ContactRow = {
   insideJokes: string;
   notes: string;
   mode: ContactMode;
-  pauseUntil: number;
-};
-
-export type DraftRow = {
-  id: number;
-  chatJid: string;
-  contactId: number | null;
-  category: string;
-  reason: string;
-  incomingText: string;
-  draftText: string;
-  status: string;
-  createdAt: number;
 };
 
 export type MemoryRow = {
@@ -363,7 +353,7 @@ export function phoneFromJid(jid: string | null | undefined): string {
 
 const contactSelect = `
   SELECT id, name, phone, pn_jid AS pnJid, lid_jid AS lidJid, level,
-    inside_jokes AS insideJokes, notes, mode, pause_until AS pauseUntil
+    inside_jokes AS insideJokes, notes, mode
   FROM contacts
 `;
 
@@ -424,13 +414,13 @@ export function createContact(input: ContactInput): ContactRow {
   return contact;
 }
 
-export function updateContact(id: number, input: Partial<ContactInput> & { pauseUntil?: number }): ContactRow | null {
+export function updateContact(id: number, input: Partial<ContactInput>): ContactRow | null {
   const current = getContact(id);
   if (!current) return null;
   const phone = input.phone !== undefined ? normalizePhone(input.phone) : current.phone;
   db.prepare(`
     UPDATE contacts SET name = ?, phone = ?, pn_jid = ?, lid_jid = ?, level = ?,
-      inside_jokes = ?, notes = ?, mode = ?, pause_until = ?, updated_at = ?
+      inside_jokes = ?, notes = ?, mode = ?, updated_at = ?
     WHERE id = ?
   `).run(
     (input.name ?? current.name).trim().slice(0, 80) || current.name,
@@ -441,7 +431,6 @@ export function updateContact(id: number, input: Partial<ContactInput> & { pause
     (input.insideJokes ?? current.insideJokes).slice(0, 2000),
     (input.notes ?? current.notes).slice(0, 2000),
     input.mode ?? current.mode,
-    input.pauseUntil ?? current.pauseUntil,
     Date.now(),
     id
   );
@@ -719,9 +708,31 @@ export function markChatRead(jid: string): void {
   broadcast("chats", listChats());
 }
 
+function removeMediaFiles(urls: string[]): void {
+  const mediaDir = path.resolve(accountDir(currentAccountId()), "media");
+  for (const url of urls) {
+    if (!url) continue;
+    const cleanUrl = url.split("?")[0];
+    const match = cleanUrl.match(/^\/api\/media\/(?:[a-zA-Z0-9_-]+\/)?([a-zA-Z0-9._-]+)$/);
+    if (!match) continue;
+    const target = path.resolve(mediaDir, path.basename(match[1]));
+    if (!target.startsWith(mediaDir + path.sep)) continue;
+    try {
+      if (fs.existsSync(target) && fs.statSync(target).isFile()) fs.unlinkSync(target);
+    } catch {}
+  }
+}
+
 export function deleteMessages(ids: number[]): void {
-  const stmt = db.prepare("DELETE FROM messages WHERE id = ?");
-  for (const id of ids) stmt.run(id);
+  const selectStmt = db.prepare("SELECT media_url AS mediaUrl FROM messages WHERE id = ?");
+  const deleteStmt = db.prepare("DELETE FROM messages WHERE id = ?");
+  const mediaUrls: string[] = [];
+  for (const id of ids) {
+    const row = selectStmt.get(id) as { mediaUrl?: string } | undefined;
+    if (row?.mediaUrl) mediaUrls.push(row.mediaUrl);
+    deleteStmt.run(id);
+  }
+  removeMediaFiles(mediaUrls);
 }
 
 export function chatAction(jid: string, action: string): void {
@@ -730,10 +741,10 @@ export function chatAction(jid: string, action: string): void {
   else if (action === "pin") db.prepare("UPDATE chats SET pinned = 1 WHERE jid = ?").run(jid);
   else if (action === "unpin") db.prepare("UPDATE chats SET pinned = 0 WHERE jid = ?").run(jid);
   else if (action === "clear") {
+    const rows = db.prepare("SELECT media_url AS mediaUrl FROM messages WHERE chat_jid = ? AND media_url != ''").all(jid) as Array<{ mediaUrl: string }>;
     db.prepare("DELETE FROM messages WHERE chat_jid = ?").run(jid);
-    db.prepare("DELETE FROM drafts WHERE chat_jid = ?").run(jid);
     db.prepare("UPDATE chats SET last_message = '', unread = 0 WHERE jid = ?").run(jid);
-    broadcast("drafts", listDrafts());
+    removeMediaFiles(rows.map((row) => row.mediaUrl));
   } else if (action === "delete") {
     clearChat(jid);
     return;
@@ -744,11 +755,11 @@ export function chatAction(jid: string, action: string): void {
 }
 
 export function clearChat(jid: string): void {
+  const rows = db.prepare("SELECT media_url AS mediaUrl FROM messages WHERE chat_jid = ? AND media_url != ''").all(jid) as Array<{ mediaUrl: string }>;
   db.prepare("DELETE FROM messages WHERE chat_jid = ?").run(jid);
-  db.prepare("DELETE FROM drafts WHERE chat_jid = ?").run(jid);
   db.prepare("DELETE FROM chats WHERE jid = ?").run(jid);
+  removeMediaFiles(rows.map((row) => row.mediaUrl));
   broadcast("chats", listChats());
-  broadcast("drafts", listDrafts());
 }
 
 export function listStickers(): StickerRow[] {
@@ -783,40 +794,7 @@ export function deleteSticker(id: number): StickerRow | null {
   return existing;
 }
 
-export function createDraft(input: Omit<DraftRow, "id" | "status" | "createdAt">): DraftRow {
-  const result = db.prepare(`
-    INSERT INTO drafts (chat_jid, contact_id, category, reason, incoming_text, draft_text, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(input.chatJid, input.contactId, input.category, input.reason, input.incomingText, input.draftText, Date.now());
-  const draft = getDraft(Number(result.lastInsertRowid)) as DraftRow;
-  broadcast("drafts", listDrafts());
-  return draft;
-}
 
-export function getDraft(id: number): DraftRow | null {
-  return (db.prepare(`
-    SELECT id, chat_jid AS chatJid, contact_id AS contactId, category, reason,
-      incoming_text AS incomingText, draft_text AS draftText, status, created_at AS createdAt
-    FROM drafts WHERE id = ?
-  `).get(id) as DraftRow | undefined) ?? null;
-}
-
-export function listDrafts(): DraftRow[] {
-  return db.prepare(`
-    SELECT id, chat_jid AS chatJid, contact_id AS contactId, category, reason,
-      incoming_text AS incomingText, draft_text AS draftText, status, created_at AS createdAt
-    FROM drafts WHERE status = 'pending' ORDER BY id DESC LIMIT 100
-  `).all() as DraftRow[];
-}
-
-export function setDraftStatus(id: number, status: string, text?: string): void {
-  if (text !== undefined) {
-    db.prepare("UPDATE drafts SET status = ?, draft_text = ? WHERE id = ?").run(status, text, id);
-  } else {
-    db.prepare("UPDATE drafts SET status = ? WHERE id = ?").run(status, id);
-  }
-  broadcast("drafts", listDrafts());
-}
 
 export function todayKey(date = new Date()): string {
   const year = date.getFullYear();
@@ -984,7 +962,12 @@ export function dashboardPinSet(): boolean {
 
 export function verifyDashboardPin(pin: string): boolean {
   const stored = getGlobalSetting("dashboard_pin_hash");
-  if (!stored) return Boolean(config.dashboardPin) && pin === config.dashboardPin;
+  if (!stored) {
+    if (!config.dashboardPin) return false;
+    const actualHash = crypto.createHash("sha256").update(pin).digest();
+    const expectedHash = crypto.createHash("sha256").update(config.dashboardPin).digest();
+    return crypto.timingSafeEqual(actualHash, expectedHash);
+  }
   const [salt, expected] = stored.split(":");
   if (!salt || !expected) return false;
   const actual = crypto.scryptSync(pin, salt, 32);

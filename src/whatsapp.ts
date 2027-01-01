@@ -47,6 +47,7 @@ type AccountSocketState = {
   state: ConnectionState;
   qrDataUrl: string | null;
   reconnectTimer: NodeJS.Timeout | null;
+  reconnectAttempts: number;
   connecting: boolean;
   manualDisconnect: boolean;
   socket: WASocket | null;
@@ -58,6 +59,23 @@ type AccountSocketState = {
 };
 
 const states = new Map<string, AccountSocketState>();
+let cachedBaileysVersion: [number, number, number] | null = null;
+
+async function getBaileysVersion(): Promise<[number, number, number]> {
+  if (cachedBaileysVersion) return cachedBaileysVersion;
+  const { version } = await fetchLatestBaileysVersion();
+  cachedBaileysVersion = version;
+  return version;
+}
+
+function scheduleReconnect(accountId: string, entry: AccountSocketState): void {
+  if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
+  const delay = Math.min(60_000, 3000 * Math.pow(2, entry.reconnectAttempts));
+  entry.reconnectAttempts = Math.min(entry.reconnectAttempts + 1, 6);
+  entry.reconnectTimer = setTimeout(() => {
+    if (!entry.manualDisconnect) void connectAccount(accountId);
+  }, delay);
+}
 
 function ensureState(accountId: string): AccountSocketState {
   let entry = states.get(accountId);
@@ -66,6 +84,7 @@ function ensureState(accountId: string): AccountSocketState {
       state: "disconnected",
       qrDataUrl: null,
       reconnectTimer: null,
+      reconnectAttempts: 0,
       connecting: false,
       manualDisconnect: false,
       socket: null,
@@ -353,7 +372,7 @@ async function syncAccountWaAvatar(accountId: string, socket: WASocket): Promise
     const meJid = rawId.replace(/:\d+@/, "@");
     const url = await socket.profilePictureUrl(meJid, "image");
     if (!url) return;
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
     if (!res.ok) return;
     const arrayBuf = await res.arrayBuffer();
     const buffer = Buffer.from(arrayBuf);
@@ -395,7 +414,7 @@ async function handleMessage(accountId: string, socket: WASocket, message: WAMes
 
   const altJid = message.key.remoteJidAlt ?? null;
   const fromMe = Boolean(message.key.fromMe);
-  const owner = getAccount(accountId)?.ownerName || "Ruby";
+  const owner = getAccount(accountId)?.ownerName || "Pemilik";
   const senderName = fromMe ? owner : (message.pushName ?? "");
   const phoneJid = isPnUser(jid) ? jid : altJid;
   const fallbackName = phoneJid ? phoneJid.split("@")[0] : jid.split("@")[0];
@@ -404,7 +423,7 @@ async function handleMessage(accountId: string, socket: WASocket, message: WAMes
   const waId = message.key.id ?? `${jid}-${timestamp}-${text}`;
   if (message.message) storeRawMessage(accountId, waId, message.message);
   const quoted = extractQuotedInfo(message, owner, fallbackName);
-  const savedMedia = await saveMedia(accountId, socket, message, viewOnce);
+  const savedMedia = viewOnce ? { mediaUrl: "", localPath: "", mimeType: "" } : await saveMedia(accountId, socket, message, false);
 
   const saved = saveMessage({
     waId,
@@ -498,7 +517,7 @@ export async function connectAccount(accountId: string): Promise<void> {
     const authDir = path.join(accountDir(accountId), "auth");
     fs.mkdirSync(authDir, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
-    const { version } = await fetchLatestBaileysVersion();
+    const version = await getBaileysVersion();
     const sock = makeWASocket({
       auth: state,
       version,
@@ -573,6 +592,7 @@ export async function connectAccount(accountId: string): Promise<void> {
         }
         if (connection === "open") {
           entry.connecting = false;
+          entry.reconnectAttempts = 0;
           setConnection(accountId, "open");
           addLog("info", "WhatsApp terhubung, sesi tersimpan lokal");
           void syncAccountWaAvatar(accountId, sock);
@@ -596,10 +616,7 @@ export async function connectAccount(accountId: string): Promise<void> {
           }
           setConnection(accountId, "closed");
           addLog("error", "koneksi WhatsApp putus, mencoba nyambung lagi, chat lama tidak akan dibalas beruntun");
-          if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
-          entry.reconnectTimer = setTimeout(() => {
-            if (!entry.manualDisconnect) void connectAccount(accountId);
-          }, 3000);
+          scheduleReconnect(accountId, entry);
         }
       });
     });
@@ -670,10 +687,7 @@ export async function connectAccount(accountId: string): Promise<void> {
     runWithAccount(accountId, () => {
       addLog("error", `gagal memulai koneksi WhatsApp: ${error instanceof Error ? error.message : "error tidak dikenal"}`);
     });
-    if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
-    entry.reconnectTimer = setTimeout(() => {
-      if (!entry.manualDisconnect) void connectAccount(accountId);
-    }, 5000);
+    scheduleReconnect(accountId, entry);
   }
 }
 
@@ -681,6 +695,7 @@ export async function disconnectAccount(accountId: string): Promise<void> {
   const entry = ensureState(accountId);
   entry.manualDisconnect = true;
   entry.connecting = false;
+  entry.reconnectAttempts = 0;
   clearPresenceIdle(entry);
   if (entry.reconnectTimer) {
     clearTimeout(entry.reconnectTimer);
@@ -714,6 +729,23 @@ export async function resetAccountSession(accountId: string): Promise<void> {
   await connectAccount(accountId);
 }
 
-export async function connectWhatsApp(): Promise<void> {
-  await connectAccount("utama");
+export function disconnectAllAccounts(): void {
+  for (const [accountId, entry] of states.entries()) {
+    entry.manualDisconnect = true;
+    entry.connecting = false;
+    entry.reconnectAttempts = 0;
+    clearPresenceIdle(entry);
+    if (entry.reconnectTimer) {
+      clearTimeout(entry.reconnectTimer);
+      entry.reconnectTimer = null;
+    }
+    setSender(accountId, null);
+    const sock = entry.socket;
+    entry.socket = null;
+    if (sock) {
+      try {
+        sock.end(undefined);
+      } catch {}
+    }
+  }
 }

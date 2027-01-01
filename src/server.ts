@@ -21,14 +21,12 @@ import {
   deleteSimulatorExample,
   deleteSticker,
   getContact,
-  getDraft,
   getPresets,
   getRubyStatus,
   getSettings,
   isBotEnabled,
   listChats,
   listContacts,
-  listDrafts,
   listLogs,
   listMemories,
   listMessages,
@@ -46,7 +44,6 @@ import {
   saveSettings,
   setBotEnabled,
   setDashboardPin,
-  setDraftStatus,
   setPresets,
   setRubyStatus,
   updateContact,
@@ -81,12 +78,37 @@ const mimeTypes: Record<string, string> = {
   ".m4a": "audio/mp4",
   ".aac": "audio/aac"
 };
-const sessions = new Set<string>();
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 5;
+const securityHeaders = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer"
+};
+const sessions = new Map<string, number>();
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 const levels: Level[] = ["negative", "stranger", "kenalan", "akrab", "super"];
-const modes: ContactMode[] = ["auto", "draft", "off", "block"];
+const modes: ContactMode[] = ["auto", "off", "block"];
+
+function isInsideDir(baseDir: string, targetPath: string): boolean {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  return resolvedTarget.startsWith(resolvedBase + path.sep);
+}
+
+function clientIp(request: http.IncomingMessage): string {
+  return request.socket.remoteAddress ?? "unknown";
+}
+
+function pruneSessions(now: number): void {
+  for (const [token, expiresAt] of sessions.entries()) {
+    if (now > expiresAt) sessions.delete(token);
+  }
+}
 
 function sendJson(response: http.ServerResponse, status: number, data: unknown): void {
-  response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  response.writeHead(status, { ...securityHeaders, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   response.end(JSON.stringify(data));
 }
 
@@ -111,7 +133,15 @@ function sessionToken(request: http.IncomingMessage): string {
 
 function authenticated(request: http.IncomingMessage): boolean {
   if (!dashboardPinSet()) return true;
-  return sessions.has(sessionToken(request));
+  const token = sessionToken(request);
+  if (!token) return false;
+  const expiresAt = sessions.get(token);
+  if (!expiresAt) return false;
+  if (Date.now() > expiresAt) {
+    sessions.delete(token);
+    return false;
+  }
+  return true;
 }
 
 function resolveAccountId(request: http.IncomingMessage, url: URL): string {
@@ -133,7 +163,6 @@ function statePayload(request?: http.IncomingMessage) {
     logs: listLogs(),
     settings: getSettings(),
     contacts: listContacts(),
-    drafts: listDrafts(),
     memories: listMemories(),
     proposals: listProposals(),
     usage: usageSummary(),
@@ -225,16 +254,32 @@ export function startServer(): http.Server {
         const method = request.method ?? "GET";
 
         if (method === "POST" && url.pathname === "/api/login") {
+          const now = Date.now();
+          const ip = clientIp(request);
+          const attempt = loginAttempts.get(ip);
+          if (attempt && now < attempt.resetAt && attempt.count >= LOGIN_MAX_ATTEMPTS) {
+            sendJson(response, 429, { error: "terlalu banyak percobaan PIN, coba lagi 15 menit lagi" });
+            return;
+          }
           const body = await readJson(request);
           const pin = typeof body.pin === "string" ? body.pin : "";
           if (!verifyDashboardPin(pin)) {
+            if (!attempt || now >= attempt.resetAt) {
+              loginAttempts.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+            } else {
+              attempt.count += 1;
+            }
             sendJson(response, 401, { error: "PIN salah" });
             return;
           }
+          loginAttempts.delete(ip);
+          pruneSessions(now);
           const token = crypto.randomBytes(24).toString("hex");
-          sessions.add(token);
+          sessions.set(token, now + SESSION_TTL_MS);
           response.writeHead(200, {
+            ...securityHeaders,
             "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
             "set-cookie": `holdmychat_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`
           });
           response.end(JSON.stringify({ ok: true }));
@@ -371,7 +416,9 @@ export function startServer(): http.Server {
         if (method === "POST" && url.pathname === "/api/logout") {
           sessions.delete(sessionToken(request));
           response.writeHead(200, {
+            ...securityHeaders,
             "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
             "set-cookie": "holdmychat_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
           });
           response.end(JSON.stringify({ ok: true }));
@@ -382,7 +429,21 @@ export function startServer(): http.Server {
           const pin = typeof body.pin === "string" ? body.pin.trim() : "";
           if (pin && pin.length < 4) throw new Error("PIN minimal 4 karakter");
           setDashboardPin(pin);
+          sessions.clear();
           broadcastState();
+          if (pin) {
+            const token = crypto.randomBytes(24).toString("hex");
+            sessions.set(token, Date.now() + SESSION_TTL_MS);
+            const payload = { ...statePayload(request), auth: { pinSet: true, authenticated: true } };
+            response.writeHead(200, {
+              ...securityHeaders,
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+              "set-cookie": `holdmychat_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`
+            });
+            response.end(JSON.stringify(payload));
+            return;
+          }
           sendJson(response, 200, statePayload(request));
           return;
         }
@@ -472,8 +533,9 @@ export function startServer(): http.Server {
           const targetAccount = getAccount(stickerMatch[1])?.id ?? "utama";
           const stickerDir = path.join(accountDir(targetAccount), "stickers");
           const filePath = path.join(stickerDir, path.basename(stickerMatch[2]));
-          if (filePath.startsWith(stickerDir) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          if (isInsideDir(stickerDir, filePath) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
             response.writeHead(200, {
+              ...securityHeaders,
               "content-type": "image/webp",
               "cache-control": "private, max-age=86400"
             });
@@ -506,7 +568,7 @@ export function startServer(): http.Server {
             const srcAccount = match[1] ? (getAccount(match[1])?.id ?? "utama") : accountId;
             const mediaDir = path.join(accountDir(srcAccount), "media");
             const srcPath = path.join(mediaDir, path.basename(match[2]));
-            if (!srcPath.startsWith(mediaDir) || !fs.existsSync(srcPath)) throw new Error("file stiker tidak ditemukan");
+            if (!isInsideDir(mediaDir, srcPath) || !fs.existsSync(srcPath)) throw new Error("file stiker tidak ditemukan");
             if (path.extname(srcPath).toLowerCase() !== ".webp") throw new Error("stiker harus format .webp");
             fs.copyFileSync(srcPath, destPath);
           } else {
@@ -533,8 +595,9 @@ export function startServer(): http.Server {
           const targetAccount = mediaMatch[1] ? (getAccount(mediaMatch[1])?.id ?? "utama") : currentAccountId();
           const mediaDir = path.join(accountDir(targetAccount), "media");
           const filePath = path.join(mediaDir, path.basename(mediaMatch[2]));
-          if (filePath.startsWith(mediaDir) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          if (isInsideDir(mediaDir, filePath) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
             response.writeHead(200, {
+              ...securityHeaders,
               "content-type": mimeTypes[path.extname(filePath).toLowerCase()] ?? "application/octet-stream",
               "cache-control": "private, max-age=86400"
             });
@@ -580,26 +643,6 @@ export function startServer(): http.Server {
           }
         }
 
-        const draftMatch = url.pathname.match(/^\/api\/drafts\/(\d+)\/(approve|reject)$/);
-        if (method === "POST" && draftMatch) {
-          const id = Number(draftMatch[1]);
-          const draft = getDraft(id);
-          if (!draft) throw new Error("draf tidak ditemukan");
-          const body = await readJson(request);
-          if (draftMatch[2] === "reject") {
-            setDraftStatus(id, "rejected");
-            addLog("info", "draf ditolak");
-          } else {
-            const text = typeof body.text === "string" && body.text.trim() ? body.text.trim() : draft.draftText;
-            const contact = draft.contactId ? getContact(draft.contactId) : null;
-            await sendReply(draft.chatJid, text, contact?.name ?? "");
-            setDraftStatus(id, "sent", text);
-            addLog("info", "draf disetujui dan terkirim");
-          }
-          broadcastState();
-          sendJson(response, 200, statePayload(request));
-          return;
-        }
 
         if (method === "POST" && url.pathname === "/api/memories") {
           const body = await readJson(request);
@@ -725,9 +768,10 @@ export function startServer(): http.Server {
 
         if (method === "GET") {
           const requested = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
-          const filePath = path.normalize(path.join(publicDir, requested));
-          if (filePath.startsWith(publicDir) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          const filePath = path.resolve(publicDir, requested);
+          if (isInsideDir(publicDir, filePath) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
             response.writeHead(200, {
+              ...securityHeaders,
               "content-type": mimeTypes[path.extname(filePath)] ?? "application/octet-stream",
               "cache-control": "no-cache"
             });

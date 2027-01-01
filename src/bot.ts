@@ -74,7 +74,7 @@ type PendingBatch = {
 };
 
 const pending = new Map<string, PendingBatch>();
-const processing = new Set<string>();
+const chatQueues = new Map<string, Promise<void>>();
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -197,12 +197,20 @@ async function handleAdminCommand(jid: string, name: string, text: string): Prom
   return false;
 }
 
+function enqueueBatch(batch: Omit<PendingBatch, "timer">): void {
+  const key = `${batch.accountId}:${batch.jid}`;
+  const previous = chatQueues.get(key) ?? Promise.resolve();
+  const next = previous
+    .catch(() => {})
+    .then(() => runWithAccount(batch.accountId, () => processBatch(batch)))
+    .finally(() => {
+      if (chatQueues.get(key) === next) chatQueues.delete(key);
+    });
+  chatQueues.set(key, next);
+}
+
 async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
   const key = `${batch.accountId}:${batch.jid}`;
-  if (processing.has(key)) {
-    await sleep(500);
-  }
-  processing.add(key);
   try {
     const settings = getSettings();
     const owner = getAccount(batch.accountId)?.ownerName || "Pemilik";
@@ -355,8 +363,6 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
     addLog("info", `balasan terkirim pakai ${result.label}, kategori ${decision.category}, level ${contact.level}`);
   } catch (error) {
     addLog("error", `bot gagal membalas: ${error instanceof Error ? error.message : "error tidak dikenal"}`);
-  } finally {
-    processing.delete(key);
   }
 }
 
@@ -372,9 +378,7 @@ export function queueIncoming(input: { jid: string; altJid: string | null; name:
     if (input.media) existing.media.push(input.media);
     existing.timer = setTimeout(() => {
       pending.delete(key);
-      runWithAccount(accountId, () => {
-        void processBatch(existing);
-      });
+      enqueueBatch(existing);
     }, Math.max(0, settings.mergeWindowMs));
     return;
   }
@@ -388,9 +392,7 @@ export function queueIncoming(input: { jid: string; altJid: string | null; name:
     media: input.media ? [input.media] : [],
     timer: setTimeout(() => {
       pending.delete(key);
-      runWithAccount(accountId, () => {
-        void processBatch(batch);
-      });
+      enqueueBatch(batch);
     }, Math.max(0, settings.mergeWindowMs))
   };
   pending.set(key, batch);

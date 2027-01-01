@@ -52,7 +52,6 @@ let S = {
   logs: [],
   settings: structuredClone(DEFAULT_SETTINGS),
   contacts: [],
-  drafts: [],
   memories: [],
   proposals: [],
   usage: { models: [], today: { total: 0, friend: 0, admin: 0 } },
@@ -81,7 +80,6 @@ const ui = {
   simBusy: false
 };
 const dirtyGuards = new Set();
-const draftTextCache = new Map();
 let toastTimer = null;
 let stateTimer = null;
 let eventSource = null;
@@ -387,7 +385,6 @@ function applyState(next, force) {
   if (!Array.isArray(S.accounts)) S.accounts = [];
   if (!Array.isArray(S.chats)) S.chats = [];
   if (!Array.isArray(S.contacts)) S.contacts = [];
-  if (!Array.isArray(S.drafts)) S.drafts = [];
   if (!Array.isArray(S.memories)) S.memories = [];
   if (!Array.isArray(S.proposals)) S.proposals = [];
   if (!Array.isArray(S.logs)) S.logs = [];
@@ -748,7 +745,6 @@ async function switchAccount(nextId) {
   ui.searchQuery = "";
   ui.simResults = [];
   dirtyGuards.clear();
-  draftTextCache.clear();
   closeInfoDrawer();
   closeChatMenu();
   closeConvPanel();
@@ -788,7 +784,6 @@ function renderTabBadges() {
 }
 
 function renderChats() {
-  if (el("draftBanner")) el("draftBanner").innerHTML = "";
   const statusBar = el("chatStatusBar");
   if (statusBar) {
     const current = settings();
@@ -1341,45 +1336,6 @@ function closeStatusModal(fromPopstate) {
   }
 }
 
-function renderDrafts() {
-  const drafts = S.drafts.filter((draft) => draft.status === "pending" || !draft.status);
-  document.querySelectorAll("[data-draft-text]").forEach((field) => {
-    draftTextCache.set(field.dataset.draftText, field.value);
-  });
-  if (focusInside("draftsBox")) return;
-  if (!drafts.length) {
-    el("draftsBox").innerHTML = "";
-    return;
-  }
-  el("draftsBox").innerHTML = `
-    <div class="block draft-block ${drafts.length ? "has-drafts" : ""}">
-      <div class="block-head">
-        <h3>Draf menunggu</h3>
-        <span class="chip ${drafts.length ? "warn" : ""}">${drafts.length} draf</span>
-      </div>
-      ${drafts.map((draft) => {
-        const contact = contactById(draft.contactId);
-        const chat = S.chats.find((item) => item.jid === draft.chatJid);
-        const who = contact ? contact.name : (chat ? chatDisplayName(chat) : "chat " + maskPhone(draft.chatJid));
-        const text = draftTextCache.has(String(draft.id)) ? draftTextCache.get(String(draft.id)) : (draft.draftText || "");
-        return `
-        <article class="card">
-          <div class="card-meta">
-            <strong>${esc(who)}</strong>
-            ${draft.category ? `<span class="chip accent">${esc(draft.category)}</span>` : ""}
-            <span class="muted small-text">${esc(fmtDateTime(draft.createdAt))}</span>
-          </div>
-          ${draft.incomingText ? `<div class="incoming">${esc(draft.incomingText)}</div>` : ""}
-          ${draft.reason ? `<p class="muted">${esc(draft.reason)}</p>` : ""}
-          <textarea data-draft-text="${esc(draft.id)}" rows="3" aria-label="Teks draf">${esc(text)}</textarea>
-          <div class="row">
-            <button type="button" class="primary" data-action="draft-approve" data-id="${esc(draft.id)}">setujui kirim</button>
-            <button type="button" class="danger" data-action="draft-reject" data-id="${esc(draft.id)}">tolak</button>
-          </div>
-        </article>`;
-      }).join("")}
-    </div>`;
-}
 
 function renderUsage() {
   const usage = S.usage || { models: [], today: {} };
@@ -2378,26 +2334,6 @@ const actions = {
     applyState(data, []);
     renderStatusModal();
     toast("preset dihapus");
-  },
-  "draft-approve": async (target) => {
-    const field = document.querySelector(`[data-draft-text="${CSS.escape(target.dataset.id)}"]`);
-    const text = field ? field.value : "";
-    if (!text.trim()) {
-      toast("drafnya kosong");
-      return;
-    }
-    target.disabled = true;
-    const data = await api("POST", "/api/drafts/" + encodeURIComponent(target.dataset.id) + "/approve", { text });
-    draftTextCache.delete(String(target.dataset.id));
-    applyState(data, []);
-    toast("draf terkirim");
-    if (ui.activeJid) void loadMessages(ui.activeJid);
-  },
-  "draft-reject": async (target) => {
-    const data = await api("POST", "/api/drafts/" + encodeURIComponent(target.dataset.id) + "/reject", {});
-    draftTextCache.delete(String(target.dataset.id));
-    applyState(data, []);
-    toast("draf ditolak");
   },
   "contact-open-chat": async (target) => {
     const contact = contactById(target.dataset.id);
@@ -3766,7 +3702,6 @@ function connectEvents() {
       refresh();
     }
   });
-  events.addEventListener("drafts", refresh);
   events.addEventListener("contacts", refresh);
   events.onerror = () => {
     el("connectionText").textContent = "dashboard lagi nyambung ulang";
