@@ -43,6 +43,9 @@ export type AppSettings = {
   readReceipts: boolean;
   typingIndicator: boolean;
   splitBubbles: boolean;
+  writingStyle: "casual" | "friendly" | "formal" | "custom";
+  customStylePrompt: string;
+  timezone: string;
   holdBehavior: "draft" | "silent" | "reply";
   groupMode: "ignore" | "log";
   adminPhone: string;
@@ -71,6 +74,9 @@ export const defaultSettings: AppSettings = {
   readReceipts: true,
   typingIndicator: true,
   splitBubbles: true,
+  writingStyle: "casual",
+  customStylePrompt: "",
+  timezone: "Asia/Jakarta",
   holdBehavior: "silent",
   groupMode: "ignore",
   adminPhone: "",
@@ -309,7 +315,7 @@ export function setRubyStatus(status: string, minutes: number | null): void {
   const clean = status.trim().slice(0, 80);
   setSetting("ruby_status", clean);
   setSetting("ruby_status_expires_at", minutes === null ? "" : String(Date.now() + minutes * 60_000));
-  addLog("info", clean ? `status Ruby diganti jadi ${clean}` : "status Ruby dikosongkan");
+  addLog("info", clean ? `status pemilik diganti jadi ${clean}` : "status pemilik dikosongkan");
 }
 
 export function getPresets(): string[] {

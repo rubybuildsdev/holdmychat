@@ -59,7 +59,7 @@ globalDb.exec(`
 CREATE TABLE IF NOT EXISTS accounts (
   id TEXT PRIMARY KEY,
   label TEXT NOT NULL,
-  owner_name TEXT NOT NULL DEFAULT 'Ruby',
+  owner_name TEXT NOT NULL DEFAULT 'Pemilik',
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS global_settings (
@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS model_usage (
 function ensureDefaultAccount(): void {
   const existing = globalDb.prepare("SELECT id FROM accounts WHERE id = 'utama'").get();
   if (!existing) {
-    globalDb.prepare("INSERT INTO accounts (id, label, owner_name, created_at) VALUES ('utama', 'Utama', 'Ruby', ?)").run(Date.now());
+    globalDb.prepare("INSERT INTO accounts (id, label, owner_name, created_at) VALUES ('utama', 'Utama', 'Pemilik', ?)").run(Date.now());
   }
 }
 
@@ -334,9 +334,9 @@ export function getAccount(id: string): AccountRow | null {
   return row ? mapAccountRow(row) : null;
 }
 
-export function createAccount(label: string, ownerName = "Ruby"): AccountRow {
+export function createAccount(label: string, ownerName = "Pemilik"): AccountRow {
   const cleanLabel = label.trim().slice(0, 40) || "Akun baru";
-  const cleanOwner = ownerName.trim().slice(0, 40) || "Ruby";
+  const cleanOwner = ownerName.trim().slice(0, 40) || "Pemilik";
   const slug = cleanLabel.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 20) || "akun";
   let id = slug;
   if (getAccount(id)) {
@@ -352,7 +352,7 @@ export function updateAccount(id: string, patch: { label?: string; ownerName?: s
   const existing = getAccount(id);
   if (!existing) throw new Error("akun tidak ditemukan");
   const label = patch.label !== undefined ? (patch.label.trim().slice(0, 40) || existing.label) : existing.label;
-  const ownerName = patch.ownerName !== undefined ? (patch.ownerName.trim().slice(0, 40) || "Ruby") : existing.ownerName;
+  const ownerName = patch.ownerName !== undefined ? (patch.ownerName.trim().slice(0, 40) || "Pemilik") : existing.ownerName;
   globalDb.prepare("UPDATE accounts SET label = ?, owner_name = ? WHERE id = ?").run(label, ownerName, id);
   return getAccount(id) as AccountRow;
 }

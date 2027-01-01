@@ -178,7 +178,7 @@ async function runSimulator(body: Record<string, unknown>) {
   const insideJokes = typeof body.insideJokes === "string" ? body.insideJokes : contact?.insideJokes ?? "";
   const notes = typeof body.notes === "string" ? body.notes : contact?.notes ?? "";
   const selectedLevel = asLevel(body.level, contact?.level ?? "akrab");
-  const owner = getAccount(currentAccountId())?.ownerName || "Ruby";
+  const owner = getAccount(currentAccountId())?.ownerName || "Pemilik";
   const compare = body.compare === true;
   const decision = classifyMessage(message);
   const targetLevels = compare ? levels : [selectedLevel];
@@ -192,7 +192,7 @@ async function runSimulator(body: Record<string, unknown>) {
         category: decision.category,
         action: "hold",
         reason: decision.reason,
-        reply: holdDraftText(decision.category, level),
+        reply: holdDraftText(decision.category, level, owner),
         model: "draf penahan"
       });
     } else {
@@ -253,7 +253,7 @@ export function startServer(): http.Server {
         if (method === "POST" && url.pathname === "/api/accounts") {
           const body = await readJson(request);
           const label = typeof body.label === "string" ? body.label : "";
-          const ownerName = typeof body.ownerName === "string" ? body.ownerName : "Ruby";
+          const ownerName = typeof body.ownerName === "string" ? body.ownerName : "Pemilik";
           const account = createAccount(label, ownerName);
           broadcastAccounts();
           sendJson(response, 200, { account, accounts: listAccountsWithStatus() });

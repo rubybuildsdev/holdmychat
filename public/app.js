@@ -23,6 +23,9 @@ const DEFAULT_SETTINGS = {
   readReceipts: true,
   typingIndicator: true,
   splitBubbles: true,
+  writingStyle: "casual",
+  customStylePrompt: "",
+  timezone: "Asia/Jakarta",
   holdBehavior: "silent",
   groupMode: "ignore",
   adminPhone: "",
@@ -628,9 +631,9 @@ function accountAvatarHtml(acc, sizeClass = "") {
 function renderAccounts() {
   const box = el("accountSwitcher");
   if (!box) return;
-  const accounts = S.accounts.length ? S.accounts : [{ id: "utama", label: "Utama", ownerName: "Ruby", avatarUrl: "", hasCustomAvatar: false, connectionState: S.connection.state }];
+  const accounts = S.accounts.length ? S.accounts : [{ id: "utama", label: "Utama", ownerName: "Pemilik", avatarUrl: "", hasCustomAvatar: false, connectionState: S.connection.state }];
   const active = accounts.find((item) => item.id === ui.accountId) || accounts[0];
-  const owner = (active && active.ownerName) || "Ruby";
+  const owner = (active && active.ownerName) || "Pemilik";
   const titleEl = el("brandTitle");
   if (titleEl) titleEl.textContent = "Bot WhatsApp " + owner;
   box.innerHTML = accounts.map((acc) => `
@@ -647,7 +650,7 @@ function renderAccounts() {
 function renderAccountModal() {
   const list = el("accountModalList");
   if (!list) return;
-  const accounts = S.accounts.length ? S.accounts : [{ id: "utama", label: "Utama", ownerName: "Ruby", avatarUrl: "", hasCustomAvatar: false, connectionState: S.connection.state }];
+  const accounts = S.accounts.length ? S.accounts : [{ id: "utama", label: "Utama", ownerName: "Pemilik", avatarUrl: "", hasCustomAvatar: false, connectionState: S.connection.state }];
   list.innerHTML = accounts.map((acc) => `
     <div class="account-modal-row">
       <div class="account-modal-top">
@@ -663,7 +666,7 @@ function renderAccountModal() {
       </div>
       <div class="account-modal-inputs">
         <input type="text" data-acc-label="${esc(acc.id)}" value="${esc(acc.label)}" placeholder="nama akun" maxlength="40">
-        <input type="text" data-acc-owner="${esc(acc.id)}" value="${esc(acc.ownerName || "Ruby")}" placeholder="nama pemilik" maxlength="40">
+        <input type="text" data-acc-owner="${esc(acc.id)}" value="${esc(acc.ownerName || "Pemilik")}" placeholder="nama pemilik" maxlength="40">
       </div>
       <div class="account-modal-actions">
         <button type="button" class="small" data-action="account-reset-session" data-id="${esc(acc.id)}">pindai ulang</button>
@@ -1857,7 +1860,23 @@ function renderPengaturan(force) {
         </div>
         ${switchField("setReadReceipts", "Tanda dibaca", "centang biru pas bot baca pesan", current.readReceipts)}
         ${switchField("setTyping", "Indikator mengetik", "tampil lagi mengetik sebelum balas", current.typingIndicator)}
-        ${switchField("setSplitBubbles", "Pecah bubble", "balasan panjang dipecah jadi beberapa bubble", current.splitBubbles)}
+        ${switchField("setSplitBubbles", "Pecah bubble", "baris baru dan balasan panjang dipecah jadi beberapa bubble", current.splitBubbles)}
+        ${selectField("setWritingStyle", "Gaya ngetik bot", current.writingStyle || "casual", [
+          { value: "casual", label: "santai (lu/gue)" },
+          { value: "friendly", label: "ramah (aku/kamu)" },
+          { value: "formal", label: "formal / bisnis" },
+          { value: "custom", label: "custom" }
+        ])}
+        <div id="customStyleWrap" class="field ${current.writingStyle === "custom" ? "" : "hidden"}">
+          <label for="setCustomStylePrompt">Instruksi gaya ngetik custom</label>
+          <textarea id="setCustomStylePrompt" rows="3" placeholder="contoh: pakai bahasa Inggris santai, maksimal 2 kalimat pendek">${esc(current.customStylePrompt || "")}</textarea>
+        </div>
+        ${selectField("setTimezone", "Zona waktu", current.timezone || "Asia/Jakarta", [
+          { value: "Asia/Jakarta", label: "WIB" },
+          { value: "Asia/Makassar", label: "WITA" },
+          { value: "Asia/Jayapura", label: "WIT" },
+          { value: "auto", label: "otomatis" }
+        ])}
         ${selectField("setHoldBehavior", "Kalau ada ajakan ketemuan atau telepon", current.holdBehavior === "reply" ? "reply" : "silent", [
           { value: "silent", label: "diam, ga dibalas" },
           { value: "reply", label: "tetap balas normal" }
@@ -1867,7 +1886,7 @@ function renderPengaturan(force) {
           { value: "log", label: "catat di log aja" }
         ])}
         <div class="field">
-          <label for="setAdminPhone">Nomor kedua lu</label>
+          <label for="setAdminPhone">Nomor admin</label>
           <input id="setAdminPhone" type="tel" value="${esc(current.adminPhone || "")}" placeholder="08xxxxxxxxxx" autocomplete="off">
           <span class="hint">chat dari nomor ini bisa perintah bot</span>
         </div>
@@ -2083,6 +2102,9 @@ function collectSettings() {
     readReceipts: el("setReadReceipts").checked,
     typingIndicator: el("setTyping").checked,
     splitBubbles: el("setSplitBubbles").checked,
+    writingStyle: el("setWritingStyle") ? el("setWritingStyle").value : "casual",
+    customStylePrompt: el("setCustomStylePrompt") ? el("setCustomStylePrompt").value.trim() : "",
+    timezone: el("setTimezone") ? el("setTimezone").value : "Asia/Jakarta",
     holdBehavior: el("setHoldBehavior").value,
     groupMode: el("setGroupMode").value,
     adminPhone: el("setAdminPhone").value.trim(),
@@ -2173,6 +2195,10 @@ const actions = {
         el("simJokes").value = contact.insideJokes || "";
         el("simNotes").value = contact.notes || "";
       }
+    }
+    if (target.dataset.target === "setWritingStyle") {
+      const wrap = el("customStyleWrap");
+      if (wrap) wrap.classList.toggle("hidden", el("setWritingStyle").value !== "custom");
     }
     if (["setThemePreset", "setThemeMode"].includes(target.dataset.target)) {
       const accentInput = el("setThemeAccent");
@@ -2587,7 +2613,7 @@ const actions = {
     const labelField = document.querySelector(`[data-acc-label="${CSS.escape(id)}"]`);
     const ownerField = document.querySelector(`[data-acc-owner="${CSS.escape(id)}"]`);
     const label = labelField ? labelField.value.trim() : "";
-    const ownerName = ownerField ? ownerField.value.trim() : "Ruby";
+    const ownerName = ownerField ? ownerField.value.trim() : "Pemilik";
     if (!label) {
       toast("nama akun ga boleh kosong");
       return;
@@ -2741,7 +2767,7 @@ const forms = {
     const labelField = el("newAccountLabel");
     const ownerField = el("newAccountOwner");
     const label = labelField ? labelField.value.trim() : "";
-    const ownerName = ownerField && ownerField.value.trim() ? ownerField.value.trim() : "Ruby";
+    const ownerName = ownerField && ownerField.value.trim() ? ownerField.value.trim() : "Pemilik";
     if (!label) {
       toast("isi nama akun dulu");
       return;
@@ -3089,7 +3115,7 @@ async function exportChat(jid) {
   }
   const lines = list.map((msg) => {
     const stamp = new Date(msg.createdAt).toLocaleString("id-ID", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
-    const sender = msg.senderName || (msg.fromMe ? (activeAccount()?.ownerName || "Ruby") : chatName);
+    const sender = msg.senderName || (msg.fromMe ? (activeAccount()?.ownerName || "Pemilik") : chatName);
     const suffix = msg.deletedBySender ? " (dihapus pengirim)" : "";
     return `[${stamp}] ${sender}: ${msg.text || ""}${suffix}`;
   });
@@ -3466,7 +3492,7 @@ el("selectCopy").addEventListener("click", async () => {
   const fallbackSender = chat ? chatDisplayName(chat) : "kontak";
   const lines = ui.messages.filter((message) => ui.selectedMessages.has(message.id)).map((message) => {
     const isAdminMsg = message.fromMe && (message.senderName === "admin" || message.category === "admin");
-    const sender = message.fromMe ? (isAdminMsg ? "admin" : (message.senderName || "bot Ruby")) : (message.senderName || fallbackSender);
+    const sender = message.fromMe ? (isAdminMsg ? "admin" : (message.senderName || "bot")) : (message.senderName || fallbackSender);
     const stamp = fmtDateTime(message.createdAt);
     return `[${stamp}] ${sender}: ${message.text}`;
   });

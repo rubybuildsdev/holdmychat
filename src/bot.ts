@@ -110,7 +110,7 @@ export async function sendReply(jid: string, text: string, contactName: string):
   const sender = activeSender();
   if (!sender) throw new Error("koneksi WhatsApp belum siap buat mengirim");
   const settings = getSettings();
-  const owner = getAccount(currentAccountId())?.ownerName || "Ruby";
+  const owner = getAccount(currentAccountId())?.ownerName || "Pemilik";
   for (const bubble of splitBubbles(text, settings.splitBubbles)) {
     const waId = await sender.sendText(jid, bubble);
     saveMessage({
@@ -133,7 +133,7 @@ export async function sendAdminMessage(jid: string, text: string, contactName: s
   const clean = text.trim();
   if (!clean) throw new Error("pesan masih kosong");
   const target = quotedWaId ? getMessageByWaId(quotedWaId) : null;
-  const owner = getAccount(currentAccountId())?.ownerName || "Ruby";
+  const owner = getAccount(currentAccountId())?.ownerName || "Pemilik";
   const waId = await sender.sendText(jid, clean, target?.waId ?? null);
   saveMessage({
     waId: waId ?? `admin-${Date.now()}-${Math.random()}`,
@@ -172,7 +172,7 @@ async function handleAdminCommand(jid: string, name: string, text: string): Prom
   if (!clean.startsWith("!")) return false;
   const [command, ...rest] = clean.slice(1).split(/\s+/);
   const arg = rest.join(" ").trim();
-  const owner = getAccount(currentAccountId())?.ownerName || "Ruby";
+  const owner = getAccount(currentAccountId())?.ownerName || "Pemilik";
   if (command === "status") {
     setRubyStatus(arg, null);
     await sendReply(jid, arg ? `status ${owner} diganti jadi ${arg}` : `status ${owner} dikosongkan`, name);
@@ -205,7 +205,7 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
   processing.add(key);
   try {
     const settings = getSettings();
-    const owner = getAccount(batch.accountId)?.ownerName || "Ruby";
+    const owner = getAccount(batch.accountId)?.ownerName || "Pemilik";
     const contact = ensureContactForChat(batch.jid, batch.altJid, batch.name);
     const incoming = batch.texts.join("\n");
     const admin = isAdmin(batch.jid, batch.altJid, contact.phone);

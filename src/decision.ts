@@ -37,10 +37,10 @@ export function classifyMessage(text: string): Decision {
     return { category: "spam", action: "ignore", reason: "terdeteksi spam atau promosi" };
   }
   if (sensitivePatterns.some((pattern) => pattern.test(clean))) {
-    return { category: "sensitif", action: "hold", reason: "topik sensitif ditahan buat Ruby" };
+    return { category: "sensitif", action: "hold", reason: "topik sensitif ditahan buat pemilik" };
   }
   if (invitationPatterns.some((pattern) => pattern.test(clean))) {
-    return { category: "ajakan", action: "hold", reason: "ajakan menunggu Ruby, bot tidak menerima atau menolak" };
+    return { category: "ajakan", action: "hold", reason: "ajakan menunggu pemilik, bot tidak menerima atau menolak" };
   }
   if (clean.includes("?") || /^(apa|siapa|kapan|dimana|di mana|kenapa|gimana|bagaimana|berapa|lagi apa|lagi ngapain)\b/i.test(clean)) {
     return { category: "info", action: "reply", reason: "pertanyaan atau minta info ringan" };
@@ -48,13 +48,14 @@ export function classifyMessage(text: string): Decision {
   return { category: "santai", action: "reply", reason: "obrolan santai" };
 }
 
-export function holdDraftText(category: Category, level: string): string {
+export function holdDraftText(category: Category, level: string, ownerName = "Pemilik"): string {
+  const owner = ownerName.trim() || "Pemilik";
   if (category === "ajakan") {
-    if (level === "super" || level === "akrab") return "yang itu gua ga bisa mutusin, nanti Ruby sendiri yang kabarin ya";
-    if (level === "negative") return "tunggu Ruby aja";
-    return "halo, gua bot-nya Ruby. ajakannya nanti Ruby sendiri yang kabarin ya";
+    if (level === "super" || level === "akrab") return `yang itu gua ga bisa mutusin, nanti ${owner} sendiri yang kabarin ya`;
+    if (level === "negative") return `tunggu ${owner} aja`;
+    return `halo, gua bot-nya ${owner}. ajakannya nanti ${owner} sendiri yang kabarin ya`;
   }
-  if (level === "negative") return "tunggu Ruby aja";
-  if (level === "super" || level === "akrab") return "yang ini mending Ruby sendiri yang jawab, nanti gua sampaikan";
-  return "halo, gua bot-nya Ruby. yang ini nanti Ruby sendiri yang balas ya";
+  if (level === "negative") return `tunggu ${owner} aja`;
+  if (level === "super" || level === "akrab") return `yang ini mending ${owner} sendiri yang jawab, nanti gua sampaikan`;
+  return `halo, gua bot-nya ${owner}. yang ini nanti ${owner} sendiri yang balas ya`;
 }

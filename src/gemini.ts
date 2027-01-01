@@ -37,33 +37,59 @@ export type ReplyResult = {
 const levelGuide: Record<Level, string> = {
   negative: "jutek, dingin, sangat singkat, tidak bertanya balik, tidak membuka status detail, tetap tidak memaki atau menyerang",
   stranger: "sopan dan aman, tidak sok akrab, tidak bercanda, tidak membuka info pribadi, status hanya umum kalau relevan",
-  kenalan: "santai tapi sopan, lu/gue ringan, boleh menyebut status Ruby, boleh bertanya balik seperlunya",
-  akrab: "lu/gue, kalimat pendek santai, boleh bercanda dan meledek ringan, boleh melanjutkan obrolan",
-  super: "gaya chat paling bebas, lu/gue, boleh iseng dan meledek ringan"
+  kenalan: "santai tapi sopan, boleh menyebut status pemilik, boleh bertanya balik seperlunya",
+  akrab: "kalimat pendek santai, boleh bercanda dan meledek ringan, boleh melanjutkan obrolan",
+  super: "gaya chat paling bebas, akrab, boleh iseng dan meledek ringan"
 };
 
-export function formatCurrentTimeWib(now = new Date()): string {
-  const formatted = new Intl.DateTimeFormat("id-ID", {
-    timeZone: "Asia/Jakarta",
-    weekday: "long",
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false
-  }).format(now);
-  return `${formatted} WIB`;
+const TIMEZONE_LABELS: Record<string, string> = {
+  "Asia/Jakarta": "WIB",
+  "Asia/Makassar": "WITA",
+  "Asia/Jayapura": "WIT"
+};
+
+export function formatCurrentTime(timezone = "Asia/Jakarta", now = new Date()): string {
+  const tz = timezone && timezone !== "auto" ? timezone : undefined;
+  try {
+    const formatted = new Intl.DateTimeFormat("id-ID", {
+      ...(tz ? { timeZone: tz } : {}),
+      weekday: "long",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).format(now);
+    const suffix = tz && TIMEZONE_LABELS[tz] ? ` ${TIMEZONE_LABELS[tz]}` : "";
+    return `${formatted}${suffix}`;
+  } catch {
+    return now.toLocaleString("id-ID");
+  }
+}
+
+function writingStyleGuide(style: string, customPrompt: string, owner: string): string {
+  if (style === "custom" && customPrompt.trim()) {
+    return `Gaya ngetik global: ${customPrompt.trim()}`;
+  }
+  if (style === "formal") {
+    return `Gaya ngetik global: sopan, rapi, dan profesional dengan sapaan saya/Anda. Tetap ringkas seperti chat WhatsApp, tanpa basa-basi panjang. Contoh gaya: Halo, saya asisten WhatsApp ${owner}. Saat ini ${owner} sedang tidak di tempat, ada yang bisa disampaikan?`;
+  }
+  if (style === "friendly") {
+    return `Gaya ngetik global: ramah dan santai dengan sapaan aku/kamu, kalimat pendek natural seperti chat WhatsApp biasa, tanpa bahasa kaku. Contoh gaya: Halo, aku bot-nya ${owner}. ${owner} lagi makan sebentar, ada apa ya?`;
+  }
+  return `Gaya ngetik global, berlaku ke semua level: kalimat mulai huruf kecil, biasanya tanpa titik di akhir, tanpa tanda pisah panjang, tanpa kata kaku seperti tentu, dengan senang hati, perlu diingat, selain itu, kesimpulannya. Partikel ditulis gamau, engga, iya si, gatau, ga, kaya, masi, kayanya. Huruf kapital hanya untuk nama orang, kota, negara, nama aplikasi atau produk, singkatan, dan istilah teknis. Contoh gaya: halo, gua bot-nya ${owner}, si ${owner} lagi makan, ada apa nih`;
 }
 
 export function buildPrompt(input: ReplyInput): string {
-  const owner = input.ownerName?.trim() || "Ruby";
-  const nowWib = formatCurrentTimeWib();
+  const settings = getSettings();
+  const owner = input.ownerName?.trim() || "Pemilik";
+  const nowText = formatCurrentTime(settings.timezone || "Asia/Jakarta");
   const parts = [
     `Kamu bot WhatsApp-nya ${owner}. Kamu bukan ${owner} dan tidak berpura-pura jadi ${owner}. Sebut ${owner} sebagai orang ketiga.`,
-    `Waktu sekarang: ${nowWib}. Pakai info ini hanya kalau relevan atau ditanya soal jam, hari, atau tanggal.`,
+    `Waktu sekarang: ${nowText}. Pakai info ini hanya kalau relevan atau ditanya soal jam, hari, atau tanggal.`,
     `Balas singkat seperti chat WhatsApp, maksimal 3 kalimat pendek. Jangan mengarang jadwal, lokasi, kegiatan, atau info pribadi ${owner}.`,
-    `Gaya ngetik global, berlaku ke semua level: kalimat mulai huruf kecil, biasanya tanpa titik di akhir, tanpa tanda pisah panjang, tanpa kata kaku seperti tentu, dengan senang hati, perlu diingat, selain itu, kesimpulannya. Partikel ditulis gamau, engga, iya si, gatau, ga, kaya, masi, kayanya. Huruf kapital hanya untuk nama orang, kota, negara, nama aplikasi atau produk, singkatan, dan istilah teknis. Contoh gaya: halo, gua bot-nya ${owner}, si ${owner} lagi makan, ada apa nih`,
+    writingStyleGuide(settings.writingStyle || "casual", settings.customStylePrompt || "", owner),
     `Jangan menerima, menolak, atau menjanjikan ajakan, pertemuan, uang, file, atau keputusan apa pun atas nama ${owner}.`,
     "Dilarang keras menyamakan stiker atau foto dengan wajah, tubuh, atau fisik pengirim, jangan bilang mirip lu, muka lu, atau muka sendiri di level mana pun termasuk akrab dan super akrab.",
     "Kalau kontak kirim stiker tanpa teks, jangan pernah mendeskripsikan, menjelaskan, atau membahas isi/ekspresi stiker itu (jangan bilang 'stiker nangis', 'ekspresi nahan ketawa', 'muka leleh', 'absurd banget', dan semacamnya). Cukup tanggapi super singkat kaya manusia di WhatsApp (1 sampai 2 kata aja seperti wkwk, haha, ngakak, anjir) atau langsung balas dengan 1 stiker yang cocok tanpa teks panjang. Kalau kontak kirim foto atau gambar, tanggapi isi gambarnya secara natural dan singkat. Kalau kontak kirim voice note, audio, video, atau video note yang dilampirkan, dengarkan isi ucapannya dan perhatikan visualnya lalu balas langsung sesuai topik yang beneran dibicarakan secara natural dan singkat, jangan mengomentari format voice note atau video note secara generik tanpa nyambung ke isinya. Kalau kontak kirim media sekali lihat, beri tahu secara singkat dan santai sesuai level kontak bahwa bot tidak bisa membuka media sekali lihat dan hanya bisa dibuka langsung di HP.",
@@ -131,12 +157,13 @@ function pickWeighted(models: ReturnType<typeof availableModels>) {
 
 function mockReply(input: ReplyInput, modelName: string): string {
   if (modelName.includes("mock-fail")) throw new Error("model mock sengaja gagal");
-  const statusPart = input.status ? `si Ruby lagi ${input.status}` : "si Ruby lagi belum bisa balas";
+  const owner = input.ownerName?.trim() || "Pemilik";
+  const statusPart = input.status ? `si ${owner} lagi ${input.status}` : `si ${owner} lagi belum bisa balas`;
   if (input.level === "negative") return "lagi sibuk, kenapa";
-  if (input.level === "stranger") return `halo, gua bot-nya Ruby. ${statusPart}, ada keperluan apa ya?`;
-  if (input.level === "kenalan") return `halo, gua bot-nya Ruby. ${statusPart}, ada apa nih?`;
-  if (input.level === "super") return `woi, gua bot-nya Ruby. ${statusPart}, tumben nyariin, ada apa`;
-  return `halo, gua bot-nya Ruby. ${statusPart}, ada apa nih`;
+  if (input.level === "stranger") return `halo, gua bot-nya ${owner}. ${statusPart}, ada keperluan apa ya?`;
+  if (input.level === "kenalan") return `halo, gua bot-nya ${owner}. ${statusPart}, ada apa nih?`;
+  if (input.level === "super") return `woi, gua bot-nya ${owner}. ${statusPart}, tumben nyariin, ada apa`;
+  return `halo, gua bot-nya ${owner}. ${statusPart}, ada apa nih`;
 }
 
 async function callGemini(modelName: string, input: ReplyInput): Promise<string> {
