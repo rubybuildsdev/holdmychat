@@ -111,6 +111,7 @@ export type MessageRow = {
   mediaUrl: string;
   mediaMime: string;
   viewOnce: boolean;
+  receiptStatus: number;
   deletedBySender: boolean;
 };
 
@@ -439,7 +440,7 @@ export function listMessages(chatJid: string, limit = 200): MessageRow[] {
   const rows = db.prepare(`
     SELECT id, wa_id AS waId, chat_jid AS chatJid, from_me AS fromMeRaw, sender_name AS senderName,
       text, created_at AS createdAt, category, media_url AS mediaUrl, media_mime AS mediaMime,
-      view_once AS viewOnceRaw, deleted_by_sender AS deletedBySenderRaw
+      view_once AS viewOnceRaw, receipt_status AS receiptStatus, deleted_by_sender AS deletedBySenderRaw
     FROM messages WHERE chat_jid = ? ORDER BY created_at DESC, id DESC LIMIT ?
   `).all(chatJid, limit) as Array<Omit<MessageRow, "fromMe" | "deletedBySender" | "viewOnce"> & { fromMeRaw: number; viewOnceRaw: number; deletedBySenderRaw: number }>;
   return rows.reverse().map((row) => ({
@@ -454,6 +455,7 @@ export function listMessages(chatJid: string, limit = 200): MessageRow[] {
     mediaUrl: row.mediaUrl ?? "",
     mediaMime: row.mediaMime ?? "",
     viewOnce: row.viewOnceRaw === 1,
+    receiptStatus: Number(row.receiptStatus ?? 0),
     deletedBySender: row.deletedBySenderRaw === 1
   }));
 }
@@ -475,6 +477,7 @@ export type IncomingMessage = {
   mediaUrl?: string;
   mediaMime?: string;
   viewOnce?: boolean;
+  receiptStatus?: number;
 };
 
 export function saveMessage(input: IncomingMessage): MessageRow | null {
@@ -489,9 +492,10 @@ export function saveMessage(input: IncomingMessage): MessageRow | null {
     ? (existingByContact.altJid || input.chatJid)
     : (input.altJid || existingByContact?.altJid || null);
 
+  const initialReceipt = input.receiptStatus ?? (input.fromMe ? 2 : 0);
   const insert = db.prepare(`
-    INSERT OR IGNORE INTO messages (wa_id, chat_jid, from_me, sender_name, text, created_at, category, media_url, media_mime, view_once)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT OR IGNORE INTO messages (wa_id, chat_jid, from_me, sender_name, text, created_at, category, media_url, media_mime, view_once, receipt_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     input.waId,
     canonicalJid,
@@ -502,7 +506,8 @@ export function saveMessage(input: IncomingMessage): MessageRow | null {
     input.category ?? "",
     input.mediaUrl ?? "",
     input.mediaMime ?? "",
-    input.viewOnce ? 1 : 0
+    input.viewOnce ? 1 : 0,
+    initialReceipt
   );
   if (insert.changes === 0) return null;
 
@@ -531,11 +536,24 @@ export function saveMessage(input: IncomingMessage): MessageRow | null {
     mediaUrl: input.mediaUrl ?? "",
     mediaMime: input.mediaMime ?? "",
     viewOnce: Boolean(input.viewOnce),
+    receiptStatus: initialReceipt,
     deletedBySender: false
   };
   broadcast("message", row);
   broadcast("chats", listChats());
   return row;
+}
+
+export function updateMessageReceiptStatus(waId: string, status: number): boolean {
+  if (!waId || status < 2) return false;
+  const existing = db.prepare("SELECT chat_jid AS chatJid, receipt_status AS receiptStatus FROM messages WHERE wa_id = ? AND from_me = 1").get(waId) as { chatJid: string; receiptStatus: number } | undefined;
+  if (!existing || existing.receiptStatus >= status) return false;
+  const result = db.prepare("UPDATE messages SET receipt_status = ? WHERE wa_id = ? AND from_me = 1 AND receipt_status < ?").run(status, waId, status);
+  if (result.changes > 0) {
+    broadcast("receipt", { waId, chatJid: existing.chatJid, receiptStatus: status });
+    return true;
+  }
+  return false;
 }
 
 export function markMessageDeletedBySender(waId: string, chatJid: string): boolean {

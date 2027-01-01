@@ -238,6 +238,7 @@ CREATE TABLE IF NOT EXISTS simulator_examples (
   ensureColumnOn(database, "messages", "media_url", "TEXT NOT NULL DEFAULT ''");
   ensureColumnOn(database, "messages", "media_mime", "TEXT NOT NULL DEFAULT ''");
   ensureColumnOn(database, "messages", "view_once", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumnOn(database, "messages", "receipt_status", "INTEGER NOT NULL DEFAULT 0");
   ensureColumnOn(database, "messages", "deleted_by_sender", "INTEGER NOT NULL DEFAULT 0");
   database.prepare("UPDATE contacts SET mode = 'auto' WHERE mode = 'draft'").run();
   const dupContacts = database.prepare("SELECT contact_id AS contactId FROM chats WHERE contact_id IS NOT NULL GROUP BY contact_id HAVING COUNT(*) > 1").all() as Array<{ contactId: number }>;

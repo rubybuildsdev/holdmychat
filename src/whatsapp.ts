@@ -17,10 +17,18 @@ import pino from "pino";
 import QRCode from "qrcode";
 import { accountDir, currentAccountId, getAccount, listAccounts, runWithAccount, setAccountAvatar } from "./accounts.js";
 import { noteManualReply, queueIncoming, setSender } from "./bot.js";
-import { addLog, getSettings, markMessageDeletedBySender, saveMessage, updateContact, type ContactRow } from "./db.js";
+import { addLog, getSettings, markMessageDeletedBySender, saveMessage, updateContact, updateMessageReceiptStatus, type ContactRow } from "./db.js";
 import { broadcast } from "./events.js";
 
 export type ConnectionState = "disconnected" | "starting" | "qr" | "connecting" | "open" | "closed" | "logged_out";
+
+export type ContactPresence = {
+  jid: string;
+  jids: string[];
+  state: string;
+  lastSeen: number | null;
+  updatedAt: number;
+};
 
 type AccountSocketState = {
   state: ConnectionState;
@@ -30,6 +38,10 @@ type AccountSocketState = {
   manualDisconnect: boolean;
   socket: WASocket | null;
   connectedAt: number;
+  presences: Map<string, ContactPresence>;
+  presenceAliases: Map<string, Set<string>>;
+  presenceIdleTimer: NodeJS.Timeout | null;
+  presenceAvailable: boolean;
 };
 
 const states = new Map<string, AccountSocketState>();
@@ -44,11 +56,105 @@ function ensureState(accountId: string): AccountSocketState {
       connecting: false,
       manualDisconnect: false,
       socket: null,
-      connectedAt: Date.now()
+      connectedAt: Date.now(),
+      presences: new Map(),
+      presenceAliases: new Map(),
+      presenceIdleTimer: null,
+      presenceAvailable: false
     };
     states.set(accountId, entry);
   }
   return entry;
+}
+
+function normalizePresenceJid(raw: string): string {
+  return raw.replace(/:\d+@/, "@");
+}
+
+function linkPresenceAliases(entry: AccountSocketState, rawJids: string[]): void {
+  const clean = [...new Set(rawJids.map(normalizePresenceJid).filter(Boolean))];
+  if (clean.length < 2) return;
+  for (const a of clean) {
+    let group = entry.presenceAliases.get(a);
+    if (!group) {
+      group = new Set();
+      entry.presenceAliases.set(a, group);
+    }
+    for (const b of clean) group.add(b);
+  }
+}
+
+function expandPresenceKeys(entry: AccountSocketState, rawJids: string[]): string[] {
+  const result = new Set<string>();
+  for (const raw of rawJids) {
+    if (!raw) continue;
+    const clean = normalizePresenceJid(raw);
+    result.add(clean);
+    const aliases = entry.presenceAliases.get(clean);
+    if (aliases) {
+      for (const alias of aliases) result.add(alias);
+    }
+  }
+  return [...result];
+}
+
+function clearPresenceIdle(entry: AccountSocketState): void {
+  if (entry.presenceIdleTimer) {
+    clearTimeout(entry.presenceIdleTimer);
+    entry.presenceIdleTimer = null;
+  }
+  entry.presenceAvailable = false;
+}
+
+function releasePresenceNow(entry: AccountSocketState, sock: WASocket): void {
+  if (entry.presenceIdleTimer) {
+    clearTimeout(entry.presenceIdleTimer);
+    entry.presenceIdleTimer = null;
+  }
+  if (entry.socket !== sock || entry.state !== "open" || !entry.presenceAvailable) return;
+  entry.presenceAvailable = false;
+  void sock.sendPresenceUpdate("unavailable").catch(() => {});
+}
+
+function schedulePresenceIdle(entry: AccountSocketState, sock: WASocket, delayMs = 3500): void {
+  if (entry.presenceIdleTimer) clearTimeout(entry.presenceIdleTimer);
+  entry.presenceIdleTimer = setTimeout(() => {
+    releasePresenceNow(entry, sock);
+  }, delayMs);
+}
+
+export function getPresence(accountId: string, jid: string, altJid?: string | null): ContactPresence | null {
+  const entry = ensureState(accountId);
+  const keys = expandPresenceKeys(entry, [jid, altJid ?? ""].filter(Boolean));
+  for (const key of keys) {
+    const found = entry.presences.get(key);
+    if (found) return found;
+  }
+  return null;
+}
+
+export async function subscribePresence(accountId: string, jid: string, altJid?: string | null): Promise<ContactPresence | null> {
+  const entry = ensureState(accountId);
+  const sock = entry.socket;
+  const targets = [jid, altJid].filter((item): item is string => Boolean(item && (isPnUser(item) || isLidUser(item)))).map(normalizePresenceJid);
+  linkPresenceAliases(entry, targets);
+  if (sock && entry.state === "open") {
+    entry.presenceAvailable = true;
+    try {
+      await sock.sendPresenceUpdate("available");
+    } catch {
+      entry.presenceAvailable = false;
+    }
+    schedulePresenceIdle(entry, sock, 3500);
+    const lidTarget = targets.find((item) => isLidUser(item));
+    const subscribeTargets = lidTarget ? [lidTarget] : [...new Set(targets)];
+    for (const target of subscribeTargets) {
+      try {
+        await sock.presenceSubscribe(target);
+      } catch {}
+    }
+  }
+  return getPresence(accountId, jid, altJid);
 }
 
 export function getConnection(accountId = currentAccountId()) {
@@ -74,15 +180,25 @@ function setConnection(accountId: string, state: ConnectionState, qr: string | n
 function isViewOnceMessage(raw: WAMessage["message"]): boolean {
   if (!raw) return false;
   if (raw.viewOnceMessage || raw.viewOnceMessageV2 || raw.viewOnceMessageV2Extension) return true;
+  if (raw.ephemeralMessage?.message && isViewOnceMessage(raw.ephemeralMessage.message)) return true;
+  if (raw.deviceSentMessage?.message && isViewOnceMessage(raw.deviceSentMessage.message)) return true;
   const inner = normalizeMessageContent(raw);
   return Boolean(inner?.imageMessage?.viewOnce || inner?.videoMessage?.viewOnce || inner?.audioMessage?.viewOnce);
 }
 
+function isViewOnceStubMessage(message: WAMessage): boolean {
+  const key = message.key as { isViewOnce?: boolean };
+  if (key.isViewOnce) return true;
+  const params = Array.isArray(message.messageStubParameters) ? message.messageStubParameters : [];
+  return params.some((item) => item === "view_once" || item === "view_once_unavailable_fanout");
+}
+
 function extractText(message: WAMessage, viewOnce = false): string {
   const content = normalizeMessageContent(message.message);
-  if (!content) return "[pesan tidak terbaca]";
+  if (!content) return viewOnce ? "[media sekali lihat]" : "[pesan tidak terbaca]";
   if (viewOnce) {
     if (content.imageMessage) return content.imageMessage.caption ? `[foto sekali lihat] ${content.imageMessage.caption}` : "[foto sekali lihat]";
+    if (content.ptvMessage) return "[video note sekali lihat]";
     if (content.videoMessage) return content.videoMessage.caption ? `[video sekali lihat] ${content.videoMessage.caption}` : "[video sekali lihat]";
     if (content.audioMessage) return "[audio sekali lihat]";
     return "[media sekali lihat]";
@@ -90,9 +206,10 @@ function extractText(message: WAMessage, viewOnce = false): string {
   if (content.conversation) return content.conversation;
   if (content.extendedTextMessage?.text) return content.extendedTextMessage.text;
   if (content.imageMessage) return content.imageMessage.caption ? `[gambar] ${content.imageMessage.caption}` : "[gambar]";
+  if (content.ptvMessage) return "[video note]";
   if (content.videoMessage) return content.videoMessage.caption ? `[video] ${content.videoMessage.caption}` : "[video]";
   if (content.documentMessage) return content.documentMessage.caption ? `[dokumen] ${content.documentMessage.caption}` : "[dokumen]";
-  if (content.audioMessage) return "[voice note atau audio]";
+  if (content.audioMessage) return content.audioMessage.ptt ? "[voice note]" : "[voice note atau audio]";
   if (content.stickerMessage) return "[stiker]";
   if (content.locationMessage) return "[lokasi]";
   if (content.contactMessage || content.contactsArrayMessage) return "[kontak]";
@@ -119,12 +236,17 @@ async function saveMedia(accountId: string, socket: WASocket, message: WAMessage
   const content = normalizeMessageContent(message.message);
   const image = content?.imageMessage;
   const sticker = content?.stickerMessage;
-  const video = viewOnce ? content?.videoMessage : undefined;
-  const audio = viewOnce ? content?.audioMessage : undefined;
-  const media = image ?? sticker ?? video ?? audio;
+  const ptv = content?.ptvMessage;
+  const video = content?.videoMessage;
+  const audio = content?.audioMessage;
+  const media = image ?? sticker ?? ptv ?? video ?? audio;
   if (!media || !content) return { mediaUrl: "", localPath: "", mimeType: "" };
+  const fileBytes = Number(media.fileLength ?? 0);
+  if (Number.isFinite(fileBytes) && fileBytes > 25 * 1024 * 1024) {
+    return { mediaUrl: "", localPath: "", mimeType: "" };
+  }
   try {
-    const targetMsg: WAMessage = viewOnce ? { ...message, message: content } : message;
+    const targetMsg: WAMessage = viewOnce || ptv ? { ...message, message: content } : message;
     const buffer = await downloadMediaMessage(
       targetMsg,
       "buffer",
@@ -132,8 +254,9 @@ async function saveMedia(accountId: string, socket: WASocket, message: WAMessage
       { logger: pino({ level: "silent" }), reuploadRequest: socket.updateMediaMessage }
     );
     if (!Buffer.isBuffer(buffer) || buffer.length === 0) return { mediaUrl: "", localPath: "", mimeType: "" };
-    const defaultMime = sticker ? "image/webp" : video ? "video/mp4" : audio ? "audio/ogg" : "image/jpeg";
-    const defaultExt = sticker ? ".webp" : video ? ".mp4" : audio ? ".ogg" : ".jpg";
+    const isVideo = Boolean(ptv || video);
+    const defaultMime = sticker ? "image/webp" : isVideo ? "video/mp4" : audio ? "audio/ogg" : "image/jpeg";
+    const defaultExt = sticker ? ".webp" : isVideo ? ".mp4" : audio ? ".ogg" : ".jpg";
     const mime = (media.mimetype ?? defaultMime).split(";")[0].trim();
     const ext = extensionForMime(mime, defaultExt);
     const mediaDir = path.join(accountDir(accountId), "media");
@@ -172,7 +295,8 @@ async function syncAccountWaAvatar(accountId: string, socket: WASocket): Promise
 
 async function handleMessage(accountId: string, socket: WASocket, message: WAMessage): Promise<void> {
   const jid = message.key.remoteJid;
-  if (!jid || !message.message) return;
+  const viewOnceStub = isViewOnceStubMessage(message);
+  if (!jid || (!message.message && !viewOnceStub)) return;
 
   if (jid.endsWith("@g.us")) {
     if (getSettings().groupMode === "log") addLog("info", "pesan grup diabaikan");
@@ -183,7 +307,7 @@ async function handleMessage(accountId: string, socket: WASocket, message: WAMes
     return;
   }
 
-  const viewOnce = isViewOnceMessage(message.message);
+  const viewOnce = viewOnceStub || isViewOnceMessage(message.message);
   const content = normalizeMessageContent(message.message);
   if (content?.protocolMessage) {
     if (content.protocolMessage.type === 0 && content.protocolMessage.key?.id) {
@@ -223,22 +347,33 @@ async function handleMessage(accountId: string, socket: WASocket, message: WAMes
     noteManualReply(jid, altJid);
     return;
   }
-  if (viewOnce) {
-    addLog("info", "media sekali lihat tersimpan lokal, bot diam");
-    return;
-  }
   const entry = ensureState(accountId);
   if (timestamp < entry.connectedAt - 120_000) {
     addLog("info", "chat lama masuk kotak masuk tanpa dibalas setelah reconnect");
     return;
   }
+  if (viewOnce) {
+    addLog("info", "media sekali lihat masuk, bot bakal balas tidak bisa membukanya");
+    queueIncoming({
+      jid,
+      altJid,
+      name: message.pushName ?? fallbackName,
+      text: "[media sekali lihat, bot tidak bisa membuka media sekali lihat]",
+      waId
+    });
+    return;
+  }
+  const canSendToAi = Boolean(
+    savedMedia.localPath &&
+    (savedMedia.mimeType.startsWith("image/") || savedMedia.mimeType.startsWith("audio/") || savedMedia.mimeType.startsWith("video/"))
+  );
   queueIncoming({
     jid,
     altJid,
     name: message.pushName ?? fallbackName,
     text,
     waId,
-    media: savedMedia.localPath ? { path: savedMedia.localPath, mimeType: savedMedia.mimeType } : undefined
+    media: canSendToAi ? { path: savedMedia.localPath, mimeType: savedMedia.mimeType } : undefined
   });
 }
 
@@ -332,6 +467,7 @@ export async function connectAccount(accountId: string): Promise<void> {
         if (connection === "close") {
           const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
           if (entry.socket === sock) {
+            clearPresenceIdle(entry);
             entry.socket = null;
             entry.connecting = false;
             setSender(accountId, null);
@@ -360,6 +496,45 @@ export async function connectAccount(accountId: string): Promise<void> {
         void runWithAccount(accountId, () => handleMessage(accountId, sock, message));
       }
     });
+    sock.ev.on("presence.update", ({ id, presences }) => {
+      if (!id || !presences) return;
+      const keys = expandPresenceKeys(entry, [id, ...Object.keys(presences)]);
+      const info = presences[id] ?? Object.values(presences)[0];
+      if (!info) return;
+      const rawState = String(info.lastKnownPresence ?? "unavailable");
+      const state = rawState === "paused" ? "available" : rawState;
+      const lastSeenSec = typeof info.lastSeen === "number" && info.lastSeen > 0 ? info.lastSeen : null;
+      const cleanId = normalizePresenceJid(id);
+      const prev = keys.map((key) => entry.presences.get(key)).find(Boolean);
+      const wasOnline = prev?.state === "available" || prev?.state === "composing" || prev?.state === "recording";
+      const lastSeen = lastSeenSec ? lastSeenSec * 1000 : (state === "unavailable" && wasOnline ? Date.now() : (prev?.lastSeen ?? null));
+      const record: ContactPresence = { jid: cleanId, jids: keys, state, lastSeen, updatedAt: Date.now() };
+      for (const key of keys) entry.presences.set(key, record);
+      broadcast("presence", record, accountId);
+      if (entry.presenceAvailable) schedulePresenceIdle(entry, sock, 400);
+    });
+    sock.ev.on("messages.update", (updates) => {
+      void runWithAccount(accountId, async () => {
+        for (const item of updates) {
+          const waId = item.key?.id;
+          const raw = item.update?.status;
+          if (!waId || typeof raw !== "number") continue;
+          const normalized = raw >= 4 ? 4 : raw === 3 ? 3 : raw === 2 ? 2 : 0;
+          if (normalized >= 2) updateMessageReceiptStatus(waId, normalized);
+        }
+      });
+    });
+    sock.ev.on("message-receipt.update", (updates) => {
+      void runWithAccount(accountId, async () => {
+        for (const item of updates) {
+          const waId = item.key?.id;
+          const receipt = item.receipt;
+          if (!waId || !receipt) continue;
+          const status = receipt.readTimestamp || receipt.playedTimestamp ? 4 : receipt.receiptTimestamp ? 3 : 0;
+          if (status >= 2) updateMessageReceiptStatus(waId, status);
+        }
+      });
+    });
   } catch (error) {
     entry.connecting = false;
     entry.socket = null;
@@ -379,6 +554,7 @@ export async function disconnectAccount(accountId: string): Promise<void> {
   const entry = ensureState(accountId);
   entry.manualDisconnect = true;
   entry.connecting = false;
+  clearPresenceIdle(entry);
   if (entry.reconnectTimer) {
     clearTimeout(entry.reconnectTimer);
     entry.reconnectTimer = null;

@@ -48,7 +48,7 @@ export function buildPrompt(input: ReplyInput): string {
     `Gaya ngetik global, berlaku ke semua level: kalimat mulai huruf kecil, biasanya tanpa titik di akhir, tanpa tanda pisah panjang, tanpa kata kaku seperti tentu, dengan senang hati, perlu diingat, selain itu, kesimpulannya. Partikel ditulis gamau, engga, iya si, gatau, ga, kaya, masi, kayanya. Huruf kapital hanya untuk nama orang, kota, negara, nama aplikasi atau produk, singkatan, dan istilah teknis. Contoh gaya: halo, gua bot-nya ${owner}, si ${owner} lagi makan, ada apa nih`,
     `Jangan menerima, menolak, atau menjanjikan ajakan, pertemuan, uang, file, atau keputusan apa pun atas nama ${owner}.`,
     "Dilarang keras menyamakan stiker atau foto dengan wajah, tubuh, atau fisik pengirim, jangan bilang mirip lu, muka lu, atau muka sendiri di level mana pun termasuk akrab dan super akrab.",
-    "Kalau kontak kirim stiker, tanggapi stikernya saja secara singkat, boleh cukup ketawa seperti wkwk atau haha. Kalau stikernya memang absurd atau punya tulisan meme yang jelas, baru boleh celetuk pendek soal isi stikernya saja, bukan soal pengirim. Kalau kontak kirim foto atau gambar, tanggapi isi gambarnya secara natural dan singkat.",
+    "Kalau kontak kirim stiker, tanggapi stikernya saja secara singkat, boleh cukup ketawa seperti wkwk atau haha. Kalau stikernya memang absurd atau punya tulisan meme yang jelas, baru boleh celetuk pendek soal isi stikernya saja, bukan soal pengirim. Kalau kontak kirim foto atau gambar, tanggapi isi gambarnya secara natural dan singkat. Kalau kontak kirim voice note, audio, video, atau video note yang dilampirkan, dengarkan isi ucapannya dan perhatikan visualnya lalu balas langsung sesuai topik yang beneran dibicarakan secara natural dan singkat, jangan mengomentari format voice note atau video note secara generik tanpa nyambung ke isinya. Kalau kontak kirim media sekali lihat, beri tahu secara singkat dan santai sesuai level kontak bahwa bot tidak bisa membuka media sekali lihat dan hanya bisa dibuka langsung di HP.",
     `Gaya ke kontak ini: ${levelGuide[input.level]}.`,
     `Nama kontak: ${input.contact.name || "tidak dikenal"}.`
   ];
@@ -136,7 +136,7 @@ async function callGemini(modelName: string, input: ReplyInput): Promise<string>
     try {
       if (item.path && fs.existsSync(item.path)) {
         const stat = fs.statSync(item.path);
-        if (stat.size > 0 && stat.size <= 4_000_000) {
+        if (stat.size > 0 && stat.size <= 12_000_000) {
           userParts.push({
             inlineData: {
               mimeType: item.mimeType || "image/jpeg",

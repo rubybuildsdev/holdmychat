@@ -70,6 +70,7 @@ const ui = {
   selectMode: false,
   selectedMessages: new Set(),
   revealedViewOnce: new Set(),
+  presenceByJid: new Map(),
   searchQuery: "",
   searchIndex: 0,
   simResults: [],
@@ -363,6 +364,74 @@ function scheduleLoadState() {
   stateTimer = setTimeout(() => void loadState([]), 350);
 }
 
+function formatLastSeen(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const time = fmtTime(ts);
+  if (d.toDateString() === now.toDateString()) return "terakhir dilihat hari ini " + time;
+  const yest = new Date(now);
+  yest.setDate(now.getDate() - 1);
+  if (d.toDateString() === yest.toDateString()) return "terakhir dilihat kemarin " + time;
+  return "terakhir dilihat " + d.toLocaleDateString("id-ID", { day: "numeric", month: "short" }) + " " + time;
+}
+
+function presenceKeysFor(chat, contact) {
+  const phone = contact && contact.phone ? normalizePhoneJs(contact.phone) : "";
+  return [chat && chat.jid, chat && chat.altJid, contact && contact.pnJid, contact && contact.lidJid, phone ? phone + "@s.whatsapp.net" : ""].filter(Boolean);
+}
+
+function presenceForChat(chat, contact) {
+  for (const key of presenceKeysFor(chat, contact)) {
+    const found = ui.presenceByJid.get(key);
+    if (found) return found;
+  }
+  return null;
+}
+
+let presenceCheckTimer = null;
+const presenceCheckedEmpty = new Set();
+
+function pingActivePresence(jid) {
+  if (!jid || S.connection.state !== "open") return;
+  const chat = S.chats.find((item) => item.jid === jid);
+  const contact = chat ? contactForChat(chat) : S.contacts.find((item) => targetJidForContact(item) === jid) || null;
+  const phone = contact && contact.phone ? normalizePhoneJs(contact.phone) : "";
+  const altJid = (chat && chat.altJid) || (contact && contact.pnJid && contact.pnJid !== jid ? contact.pnJid : null) || (phone ? phone + "@s.whatsapp.net" : null);
+  ui.presenceCheckingJid = jid;
+  presenceCheckedEmpty.delete(jid);
+  renderConversationHead();
+  if (presenceCheckTimer) clearTimeout(presenceCheckTimer);
+  presenceCheckTimer = setTimeout(() => {
+    presenceCheckTimer = null;
+    if (ui.presenceCheckingJid === jid) {
+      ui.presenceCheckingJid = null;
+      presenceCheckedEmpty.add(jid);
+      renderConversationHead();
+    }
+  }, 4000);
+  api("POST", "/api/presence/subscribe", { jid, altJid }).then((data) => {
+    if (data && data.presence) {
+      const list = Array.isArray(data.presence.jids) && data.presence.jids.length ? data.presence.jids : [data.presence.jid];
+      list.filter(Boolean).forEach((key) => ui.presenceByJid.set(key, data.presence));
+      if (ui.activeJid === jid) renderConversationHead();
+    }
+  }).catch(() => {
+    if (ui.presenceCheckingJid === jid) {
+      ui.presenceCheckingJid = null;
+      renderConversationHead();
+    }
+  });
+}
+
+function renderTickHtml(status) {
+  const n = Number(status || 0);
+  if (n >= 4) return `<span class="tick read" title="dibaca">&#10003;&#10003;</span>`;
+  if (n === 3) return `<span class="tick delivered" title="diterima">&#10003;&#10003;</span>`;
+  return `<span class="tick sent" title="terkirim">&#10003;</span>`;
+}
+
 async function loadMessages(jid) {
   if (!jid) {
     ui.messages = [];
@@ -474,20 +543,62 @@ function renderAccountModal() {
     </div>`).join("");
 }
 
+let mobileReturnTimer = null;
+let handlingPopstate = false;
+
+function isMobileViewport() {
+  return window.innerWidth <= 760;
+}
+
+function pushMobileLayer(layer) {
+  if (!isMobileViewport() || handlingPopstate) return;
+  if (history.state && history.state.mobileLayer === layer) return;
+  try {
+    history.pushState({ mobileLayer: layer }, "");
+  } catch {}
+}
+
+function popMobileLayer(layer) {
+  if (handlingPopstate) return;
+  if (history.state && history.state.mobileLayer === layer) {
+    try {
+      history.back();
+    } catch {}
+  }
+}
+
+function enterMobileChat() {
+  document.body.classList.remove("chat-returning");
+  document.body.classList.add("chat-open");
+  pushMobileLayer("chat");
+}
+
+function leaveMobileChat(fromPopstate) {
+  closeInfoDrawer(true);
+  if (!document.body.classList.contains("chat-open")) return;
+  document.body.classList.remove("chat-open");
+  document.body.classList.add("chat-returning");
+  clearTimeout(mobileReturnTimer);
+  mobileReturnTimer = setTimeout(() => document.body.classList.remove("chat-returning"), 260);
+  if (!fromPopstate) popMobileLayer("chat");
+}
+
 function openAccountModal() {
   renderAccountModal();
   const modal = el("accountModal");
   if (modal) {
     modal.classList.remove("hidden");
     modal.setAttribute("aria-hidden", "false");
+    pushMobileLayer("account-modal");
   }
 }
 
-function closeAccountModal() {
+function closeAccountModal(fromPopstate) {
   const modal = el("accountModal");
-  if (modal) {
+  if (modal && !modal.classList.contains("hidden")) {
     modal.classList.add("hidden");
     modal.setAttribute("aria-hidden", "true");
+    if (!fromPopstate) popMobileLayer("account-modal");
   }
 }
 
@@ -601,15 +712,35 @@ function renderConversationHead() {
     : (ui.activeJid ? S.contacts.find((item) => targetJidForContact(item) === ui.activeJid) || null : null);
   const hasTarget = Boolean(chat || contact);
   el("activeChatName").textContent = chat ? chatDisplayName(chat) : contact ? contact.name : "Kotak masuk";
+  const metaEl = el("activeChatMeta");
   if (!hasTarget) {
-    el("activeChatMeta").textContent = "pilih chat di kiri";
+    metaEl.classList.remove("presence-live", "presence-pingable");
+    metaEl.title = "";
+    metaEl.textContent = "pilih chat di kiri";
   } else {
-    const parts = [];
-    if (contact) parts.push("level " + (LEVEL_LABELS[contact.level] || contact.level) + ", mode " + (MODE_LABELS[contact.mode] || contact.mode));
-    else parts.push("belum jadi kontak, " + maskPhone(chat.jid));
-    if (isContactPaused(contact)) parts.push("jeda sampai " + fmtTime(contact.pauseUntil));
-    if (chat && !isChatAllowedByScope(chat, contact)) parts.push("di luar daftar balas");
-    el("activeChatMeta").textContent = parts.join(" · ");
+    const canPing = S.connection.state === "open";
+    const presence = presenceForChat(chat, contact);
+    let presenceText = "";
+    let isLive = false;
+    if (ui.presenceCheckingJid && ui.presenceCheckingJid === ui.activeJid) {
+      presenceText = "mengecek status...";
+    } else if (presence) {
+      if (presence.state === "composing") { presenceText = "sedang mengetik..."; isLive = true; }
+      else if (presence.state === "recording") { presenceText = "merekam audio..."; isLive = true; }
+      else if (presence.state === "available") { presenceText = "online"; isLive = true; }
+      else if (presence.lastSeen) { presenceText = formatLastSeen(presence.lastSeen); }
+      else { presenceText = "offline"; }
+    } else if (!canPing) {
+      presenceText = "belum tersambung";
+    } else if (presenceCheckedEmpty.has(ui.activeJid)) {
+      presenceText = "status disembunyikan / offline, ketuk cek lagi";
+    } else {
+      presenceText = "ketuk untuk cek status";
+    }
+    metaEl.classList.toggle("presence-live", isLive);
+    metaEl.classList.toggle("presence-pingable", canPing);
+    metaEl.title = canPing ? "ketuk untuk ping status online / terakhir dilihat" : "";
+    metaEl.textContent = presenceText;
   }
   el("convMenuButton").classList.toggle("hidden", !chat);
   if (el("chatComposer")) el("chatComposer").classList.toggle("hidden", !hasTarget);
@@ -637,7 +768,7 @@ function renderMessageMedia(message, isSticker) {
     const kind = mediaKindFor(message);
     const badge = `<span class="view-once-badge"><span class="vo-dot">1</span>sekali lihat</span>`;
     if (!message.mediaUrl) {
-      return `${badge}<div class="view-once-empty">media sekali lihat tidak tersimpan</div>`;
+      return `${badge}<div class="view-once-empty">hanya bisa dibuka di HP (dibatasi WhatsApp di perangkat tertaut)</div>`;
     }
     if (kind === "video") {
       if (!revealed) {
@@ -681,6 +812,14 @@ function renderMessageMedia(message, isSticker) {
       </div>`;
   }
   if (!message.mediaUrl) return "";
+  const kind = mediaKindFor(message);
+  if (kind === "audio") {
+    return `<audio class="bubble-audio" src="${esc(message.mediaUrl)}" controls preload="metadata"></audio>`;
+  }
+  if (kind === "video") {
+    const isVideoNote = message.text === "[video note]";
+    return `<video class="${isVideoNote ? "bubble-video-note" : "bubble-video"}" src="${esc(message.mediaUrl)}" controls playsinline preload="metadata"></video>`;
+  }
   return `<a class="bubble-media-link" href="${esc(message.mediaUrl)}" target="_blank" rel="noopener"><img class="${isSticker ? "bubble-sticker" : "bubble-media"}" src="${esc(message.mediaUrl)}" alt="${isSticker ? "stiker" : "gambar"}" loading="lazy"></a>`;
 }
 
@@ -707,10 +846,10 @@ function renderMessages(preserveScroll = false) {
     const isSticker = Boolean(message.mediaUrl) && message.text === "[stiker]";
     let displayText = message.text || "";
     if (message.mediaUrl) {
-      if (["[gambar]", "[stiker]", "[foto sekali lihat]", "[video sekali lihat]", "[audio sekali lihat]", "[media sekali lihat]"].includes(displayText)) {
+      if (["[gambar]", "[stiker]", "[video]", "[video note]", "[voice note]", "[voice note atau audio]", "[foto sekali lihat]", "[video sekali lihat]", "[video note sekali lihat]", "[audio sekali lihat]", "[media sekali lihat]"].includes(displayText)) {
         displayText = "";
       } else {
-        displayText = displayText.replace(/^\[(gambar|foto sekali lihat|video sekali lihat)\]\s*/, "");
+        displayText = displayText.replace(/^\[(gambar|video|foto sekali lihat|video sekali lihat)\]\s*/, "");
       }
     }
     const mediaOnly = Boolean(message.mediaUrl) && !displayText && !message.viewOnce;
@@ -723,7 +862,7 @@ function renderMessages(preserveScroll = false) {
         ${displayText ? `<span class="bubble-text">${esc(displayText)}</span>` : ""}
         <span class="bubble-meta">
           ${isAdminMsg ? `<span class="bubble-admin-tag">admin</span>` : ""}
-          <time>${esc(fmtTime(message.createdAt))}${message.fromMe ? ` <span class="tick">&#10003;&#10003;</span>` : ""}</time>
+          <time>${esc(fmtTime(message.createdAt))}${message.fromMe ? ` ${renderTickHtml(message.receiptStatus)}` : ""}</time>
         </span>
       </div>`;
   }).join("");
@@ -1601,6 +1740,7 @@ function renderPengaturan(force) {
           <button type="button" data-action="pin-set">pasang PIN</button>
         </div>
         ${S.auth.pinSet ? `<div class="row wrap">
+          <button type="button" data-action="logout">keluar dari dashboard</button>
           <button type="button" class="danger" data-action="pin-remove">hapus PIN</button>
         </div>` : ""}
       </details>
@@ -1800,8 +1940,8 @@ const actions = {
   },
   "chat-open": async (target) => {
     ui.activeJid = target.dataset.jid;
-    closeInfoDrawer();
-    document.body.classList.add("chat-open");
+    closeInfoDrawer(true);
+    enterMobileChat();
     renderChats();
     renderConversationHead();
     await loadMessages(ui.activeJid);
@@ -1912,8 +2052,8 @@ const actions = {
     }
     openPanel("chat");
     ui.activeJid = jid;
-    closeInfoDrawer();
-    document.body.classList.add("chat-open");
+    closeInfoDrawer(true);
+    enterMobileChat();
     renderChats();
     renderConversationHead();
     if (chat) {
@@ -2322,6 +2462,7 @@ function openChatMenu(jid, x, y) {
     <div class="chat-menu-sep"></div>
     <button type="button" data-menu="archive"><span class="menu-icon">${MENU_ICONS.archive}</span>${chat.archived ? "buka arsip" : "arsipkan chat"}</button>
     <button type="button" data-menu="pin"><span class="menu-icon">${MENU_ICONS.pin}</span>${chat.pinned ? "lepas sematan" : "sematkan chat"}</button>
+    <button type="button" data-menu="export-chat"><span class="menu-icon">${CONV_ICONS.export}</span>ekspor obrolan</button>
     <button type="button" data-menu="clear-messages"><span class="menu-icon">${MENU_ICONS.clear}</span>bersihkan obrolan</button>
     <button type="button" class="danger" data-menu="delete-chat"><span class="menu-icon">${MENU_ICONS.trash}</span>hapus obrolan</button>`;
   document.body.appendChild(menu);
@@ -2352,8 +2493,8 @@ function openChatMenu(jid, x, y) {
     closeChatMenu();
     if (action === "open") {
       ui.activeJid = jid;
-      closeInfoDrawer();
-      document.body.classList.add("chat-open");
+      closeInfoDrawer(true);
+      enterMobileChat();
       openPanel("chat");
       renderChats();
       renderConversationHead();
@@ -2365,6 +2506,8 @@ function openChatMenu(jid, x, y) {
       renderChats();
       renderConversationHead();
       openPersonaForActiveChat();
+    } else if (action === "export-chat") {
+      await runAction(() => exportChat(jid));
     } else if (action === "archive" || action === "pin" || action === "clear-messages" || action === "delete-chat") {
       const serverAction = action === "archive" ? (chat.archived ? "unarchive" : "archive")
         : action === "pin" ? (chat.pinned ? "unpin" : "pin")
@@ -2528,8 +2671,20 @@ document.querySelectorAll(".bottom-nav button").forEach((button) => {
 });
 el("drawerBackdrop").addEventListener("click", closeDrawer);
 el("backButton").addEventListener("click", () => {
-  closeInfoDrawer();
-  document.body.classList.remove("chat-open");
+  leaveMobileChat(false);
+});
+window.addEventListener("popstate", () => {
+  handlingPopstate = true;
+  const modal = el("accountModal");
+  const drawer = el("contactInfoDrawer");
+  if (modal && !modal.classList.contains("hidden")) {
+    closeAccountModal(true);
+  } else if (drawer && drawer.classList.contains("open")) {
+    closeInfoDrawer(true);
+  } else if (document.body.classList.contains("chat-open")) {
+    leaveMobileChat(true);
+  }
+  handlingPopstate = false;
 });
 function openPersonaForActiveChat() {
   const chat = S.chats.find((item) => item.jid === ui.activeJid);
@@ -2569,17 +2724,49 @@ const CONV_ICONS = {
   info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
   search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
   select: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>',
-  theme: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="8.5" cy="10.5" r="1" fill="currentColor"/><circle cx="15.5" cy="10.5" r="1" fill="currentColor"/><circle cx="12" cy="15.5" r="1" fill="currentColor"/></svg>'
+  theme: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="8.5" cy="10.5" r="1" fill="currentColor"/><circle cx="15.5" cy="10.5" r="1" fill="currentColor"/><circle cx="12" cy="15.5" r="1" fill="currentColor"/></svg>',
+  export: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>'
 };
+
+async function exportChat(jid) {
+  if (!jid) return;
+  const chat = S.chats.find((item) => item.jid === jid);
+  const chatName = chat ? chatDisplayName(chat) : jid.split("@")[0];
+  const data = await api("GET", "/api/messages?jid=" + encodeURIComponent(jid) + "&limit=10000");
+  const list = data && Array.isArray(data.messages) ? data.messages : [];
+  if (!list.length) {
+    toast("belum ada pesan untuk diekspor");
+    return;
+  }
+  const lines = list.map((msg) => {
+    const stamp = new Date(msg.createdAt).toLocaleString("id-ID", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+    const sender = msg.senderName || (msg.fromMe ? (activeAccount()?.ownerName || "Ruby") : chatName);
+    const suffix = msg.deletedBySender ? " (dihapus pengirim)" : "";
+    return `[${stamp}] ${sender}: ${msg.text || ""}${suffix}`;
+  });
+  const safeName = chatName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "obrolan";
+  const today = new Date().toISOString().slice(0, 10);
+  const blob = new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `chat-${safeName}-${today}.txt`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast("obrolan diekspor (" + list.length + " pesan)");
+}
 
 function closeConvPanel() {
   el("convPanel").classList.add("hidden");
   el("convPanel").innerHTML = "";
 }
 
-function closeInfoDrawer() {
+function closeInfoDrawer(fromPopstate) {
   const drawer = el("contactInfoDrawer");
   const backdrop = el("infoDrawerBackdrop");
+  const wasOpen = Boolean(drawer && drawer.classList.contains("open"));
   if (drawer) {
     drawer.classList.remove("open");
     drawer.setAttribute("aria-hidden", "true");
@@ -2588,6 +2775,7 @@ function closeInfoDrawer() {
     backdrop.classList.remove("open");
     backdrop.setAttribute("aria-hidden", "true");
   }
+  if (wasOpen && !fromPopstate) popMobileLayer("info");
 }
 
 function renderInfoKontak() {
@@ -2682,6 +2870,7 @@ function renderInfoKontak() {
         ${contact ? `<button type="button" class="info-action-btn" data-info-test="${esc(contact.id)}"><span class="menu-icon">${CONV_ICONS.info}</span>tes persona</button>` : ""}
         <button type="button" class="info-action-btn" data-info-chat-action="${chat.pinned ? "unpin" : "pin"}"><span class="menu-icon">${MENU_ICONS.pin}</span>${chat.pinned ? "lepas sematan" : "sematkan chat"}</button>
         <button type="button" class="info-action-btn" data-info-chat-action="${chat.archived ? "unarchive" : "archive"}"><span class="menu-icon">${MENU_ICONS.archive}</span>${chat.archived ? "buka arsip" : "arsipkan chat"}</button>
+        <button type="button" class="info-action-btn" data-info-export-chat><span class="menu-icon">${CONV_ICONS.export}</span>ekspor obrolan</button>
         <button type="button" class="info-action-btn" data-info-chat-action="clear"><span class="menu-icon">${MENU_ICONS.clear}</span>bersihkan obrolan</button>
         <button type="button" class="info-action-btn danger" data-info-chat-action="delete"><span class="menu-icon">${MENU_ICONS.trash}</span>hapus obrolan</button>
       </div>
@@ -2701,6 +2890,7 @@ function openInfoKontak() {
     backdrop.classList.add("open");
     backdrop.setAttribute("aria-hidden", "false");
   }
+  pushMobileLayer("info");
 }
 
 function openTemaObrolan() {
@@ -2735,6 +2925,15 @@ el("convPanel").addEventListener("click", (event) => {
 });
 
 el("infoDrawerBackdrop").addEventListener("click", closeInfoDrawer);
+
+const activeMetaEl = el("activeChatMeta");
+if (activeMetaEl) {
+  activeMetaEl.addEventListener("click", (event) => {
+    if (!ui.activeJid || S.connection.state !== "open") return;
+    event.stopPropagation();
+    pingActivePresence(ui.activeJid);
+  });
+}
 
 const convTitleEl = document.querySelector(".conv-title");
 if (convTitleEl) {
@@ -2832,6 +3031,10 @@ el("contactInfoDrawer").addEventListener("click", async (event) => {
     });
     return;
   }
+  if (event.target.closest("[data-info-export-chat]") && ui.activeJid) {
+    void runAction(() => exportChat(ui.activeJid));
+    return;
+  }
   const actionButton = event.target.closest("[data-info-chat-action]");
   if (actionButton && ui.activeJid) {
     const jid = ui.activeJid;
@@ -2872,7 +3075,8 @@ el("convMenuButton").addEventListener("click", (event) => {
     <button type="button" data-conv="info"><span class="menu-icon">${CONV_ICONS.info}</span>info kontak</button>
     <button type="button" data-conv="search"><span class="menu-icon">${CONV_ICONS.search}</span>cari pesan</button>
     <button type="button" data-conv="select"><span class="menu-icon">${CONV_ICONS.select}</span>pilih pesan</button>
-    <button type="button" data-conv="theme"><span class="menu-icon">${CONV_ICONS.theme}</span>tema obrolan</button>`;
+    <button type="button" data-conv="theme"><span class="menu-icon">${CONV_ICONS.theme}</span>tema obrolan</button>
+    <button type="button" data-conv="export"><span class="menu-icon">${CONV_ICONS.export}</span>ekspor obrolan</button>`;
   document.body.appendChild(menu);
   menu.style.left = Math.max(12, rect.right - 240) + "px";
   menu.style.top = (rect.bottom + 6) + "px";
@@ -2883,6 +3087,7 @@ el("convMenuButton").addEventListener("click", (event) => {
     if (item.dataset.conv === "info") openInfoKontak();
     else if (item.dataset.conv === "theme") openTemaObrolan();
     else if (item.dataset.conv === "select") setSelectMode(true);
+    else if (item.dataset.conv === "export") void runAction(() => exportChat(ui.activeJid));
     else if (item.dataset.conv === "search") {
       el("convSearch").classList.remove("hidden");
       el("convSearchInput").focus();
@@ -3018,6 +3223,7 @@ function connectEvents() {
       if (targetAccount === ui.accountId) {
         S.connection = { state: conn.state, qrDataUrl: conn.qrDataUrl ?? null };
         renderConnection();
+        renderConversationHead();
       }
       if (Array.isArray(S.accounts)) {
         const found = S.accounts.find((item) => item.id === targetAccount);
@@ -3029,6 +3235,36 @@ function connectEvents() {
     } catch (error) {
       refresh();
     }
+  });
+  events.addEventListener("presence", (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      if (data && data.jid) {
+        const incomingKeys = Array.isArray(data.jids) && data.jids.length ? data.jids : [data.jid];
+        incomingKeys.filter(Boolean).forEach((key) => ui.presenceByJid.set(key, data));
+        const activeChat = S.chats.find((item) => item.jid === ui.activeJid);
+        const activeContact = activeChat ? contactForChat(activeChat) : null;
+        const activeKeys = presenceKeysFor(activeChat, activeContact);
+        if (incomingKeys.some((key) => activeKeys.includes(key))) {
+          if (presenceCheckTimer) { clearTimeout(presenceCheckTimer); presenceCheckTimer = null; }
+          ui.presenceCheckingJid = null;
+          presenceCheckedEmpty.delete(ui.activeJid);
+          renderConversationHead();
+        }
+      }
+    } catch {}
+  });
+  events.addEventListener("receipt", (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      if (data && data.waId && data.chatJid === ui.activeJid) {
+        const found = ui.messages.find((item) => item.waId === data.waId);
+        if (found && Number(data.receiptStatus) > Number(found.receiptStatus || 0)) {
+          found.receiptStatus = Number(data.receiptStatus);
+          renderMessages(true);
+        }
+      }
+    } catch {}
   });
   events.addEventListener("message_deleted", (event) => {
     try {

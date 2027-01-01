@@ -56,7 +56,7 @@ import {
 } from "./db.js";
 import { addEventClient, broadcast } from "./events.js";
 import { generateReply } from "./gemini.js";
-import { connectAccount, disconnectAccount, getConnection, listAccountsWithStatus, resetAccountSession, resolveContactLid } from "./whatsapp.js";
+import { connectAccount, disconnectAccount, getConnection, getPresence, listAccountsWithStatus, resetAccountSession, resolveContactLid, subscribePresence } from "./whatsapp.js";
 
 const publicDir = path.join(config.rootDir, "public");
 const mimeTypes: Record<string, string> = {
@@ -340,7 +340,17 @@ export function startServer(): http.Server {
         }
         if (method === "GET" && url.pathname === "/api/messages") {
           const jid = url.searchParams.get("jid") ?? "";
-          sendJson(response, 200, { messages: jid ? listMessages(jid) : [] });
+          const rawLimit = Number(url.searchParams.get("limit"));
+          const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 10000) : 200;
+          sendJson(response, 200, { messages: jid ? listMessages(jid, limit) : [] });
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/presence/subscribe") {
+          const body = await readJson(request);
+          const jid = typeof body.jid === "string" ? body.jid : "";
+          const altJid = typeof body.altJid === "string" ? body.altJid : null;
+          const presence = jid ? await subscribePresence(currentAccountId(), jid, altJid) : getPresence(currentAccountId(), jid, altJid);
+          sendJson(response, 200, { presence });
           return;
         }
         if (method === "GET" && url.pathname === "/api/events") {
