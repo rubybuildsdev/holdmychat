@@ -9,3 +9,4 @@ backups/
 *.db-wal
 *.log
 .DS_Store
+KONTEKS-GEMINI.md
