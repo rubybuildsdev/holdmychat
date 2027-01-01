@@ -26,5 +26,19 @@
     "test": "node scripts/test-local.mjs"
   },
   "type": "module",
-  "version": "1.0.0"
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Local WhatsApp stand-in bot powered by Gemini, with a web dashboard, multi-account support, and per-contact personas.",
+  "keywords": [
+    "whatsapp",
+    "whatsapp-bot",
+    "baileys",
+    "gemini",
+    "ai-chatbot",
+    "chatbot",
+    "nodejs",
+    "typescript",
+    "sqlite",
+    "multi-account"
+  ]
 }
