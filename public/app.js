@@ -386,7 +386,7 @@ function renderMessages() {
     return divider + `
       <div class="bubble ${message.fromMe ? "me" : ""}">
         ${!message.fromMe && message.senderName ? `<span class="sender">${esc(message.senderName)}</span>` : ""}
-        <span>${esc(message.text)}</span>
+        <span class="bubble-text">${esc(message.text)}</span>
         <span class="bubble-meta">
           ${message.category ? `<span class="chip">${esc(message.category)}</span>` : ""}
           <time>${esc(fmtTime(message.createdAt))}${message.fromMe ? ` <span class="tick">&#10003;&#10003;</span>` : ""}</time>
