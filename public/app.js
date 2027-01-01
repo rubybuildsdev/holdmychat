@@ -1,7 +1,8 @@
 const LEVELS = ["negative", "stranger", "kenalan", "akrab", "super"];
 const LEVEL_LABELS = { negative: "negatif", stranger: "asing", kenalan: "kenalan", akrab: "akrab", super: "super akrab" };
-const MODE_LABELS = { auto: "auto", draft: "draf", off: "diam", block: "blokir" };
+const MODE_LABELS = { auto: "auto", draft: "auto", off: "diam", block: "blokir" };
 const CONNECTION_LABELS = {
+  disconnected: "belum tersambung",
   starting: "menyiapkan koneksi",
   qr: "menunggu pindai QR",
   connecting: "menghubungkan ke WhatsApp",
@@ -10,7 +11,10 @@ const CONNECTION_LABELS = {
   logged_out: "sesi keluar, perlu pindai ulang"
 };
 const DEFAULT_SETTINGS = {
-  globalMode: "draft",
+  globalMode: "auto",
+  replyScope: "everyone",
+  replyAllowedContactIds: [],
+  replyAllowedPhones: [],
   replyDelayMinMs: 3000,
   replyDelayMaxMs: 9000,
   mergeWindowMs: 4000,
@@ -18,14 +22,14 @@ const DEFAULT_SETTINGS = {
   typingIndicator: true,
   splitBubbles: true,
   manualPauseMinutes: 30,
-  holdBehavior: "draft",
+  holdBehavior: "silent",
   groupMode: "ignore",
   adminPhone: "",
   contextMessages: 20,
   limits: { friendDaily: 200, perContactDaily: 40, adminDaily: 100, totalDaily: 300 },
   models: [],
   quotaWarnPercents: [20, 5],
-  lowQuotaMode: "draft",
+  lowQuotaMode: "normal",
   learningEnabled: true,
   backupEnabled: true,
   backupIntervalHours: 24,
@@ -34,7 +38,9 @@ const DEFAULT_SETTINGS = {
 };
 
 let S = {
-  connection: { state: "starting", qrDataUrl: null },
+  accountId: "utama",
+  accounts: [],
+  connection: { state: "disconnected", qrDataUrl: null },
   botEnabled: false,
   rubyStatus: { status: "", expiresAt: null },
   presets: [],
@@ -52,6 +58,8 @@ let S = {
 };
 
 const ui = {
+  accountId: localStorage.getItem("activeAccountId") || "utama",
+  railCollapsed: localStorage.getItem("railCollapsed") === "1",
   activeJid: null,
   messages: [],
   tab: "kontrol",
@@ -61,6 +69,7 @@ const ui = {
   showArchived: false,
   selectMode: false,
   selectedMessages: new Set(),
+  revealedViewOnce: new Set(),
   searchQuery: "",
   searchIndex: 0,
   simResults: [],
@@ -70,6 +79,7 @@ const dirtyGuards = new Set();
 const draftTextCache = new Map();
 let toastTimer = null;
 let stateTimer = null;
+let eventSource = null;
 
 const el = (id) => document.getElementById(id);
 
@@ -127,9 +137,9 @@ function avatarStyle(name) {
 }
 
 function chatDisplayName(chat) {
-  if (chat.name && !/^\d{7,}$/.test(String(chat.name).replace(/[\s+-]/g, ""))) return chat.name;
   const contact = contactForChat(chat);
   if (contact && contact.name) return contact.name;
+  if (chat.name && !/^\d{7,}$/.test(String(chat.name).replace(/[\s+-]/g, ""))) return chat.name;
   return "Chat " + maskPhone(chat.jid);
 }
 
@@ -146,6 +156,82 @@ function contactById(id) {
   return S.contacts.find((item) => String(item.id) === String(id)) || null;
 }
 
+function isContactPaused(contact) {
+  return Boolean(contact && settings().manualPauseMinutes > 0 && Number(contact.pauseUntil || 0) > Date.now());
+}
+
+function normalizePhoneJs(value) {
+  const digits = String(value || "").replace(/\D/g, "");
+  if (!digits) return "";
+  return digits.startsWith("0") ? "62" + digits.slice(1) : digits;
+}
+
+function findChatForContact(contact) {
+  if (!contact) return null;
+  const phone = normalizePhoneJs(contact.phone);
+  return S.chats.find((chat) => {
+    if (chat.contactId && String(chat.contactId) === String(contact.id)) return true;
+    if (contact.pnJid && (chat.jid === contact.pnJid || chat.altJid === contact.pnJid)) return true;
+    if (contact.lidJid && (chat.jid === contact.lidJid || chat.altJid === contact.lidJid)) return true;
+    if (phone) {
+      const jidDigits = chat.jid && chat.jid.endsWith("@s.whatsapp.net") ? normalizePhoneJs(chat.jid.split("@")[0]) : "";
+      const altDigits = chat.altJid && chat.altJid.endsWith("@s.whatsapp.net") ? normalizePhoneJs(chat.altJid.split("@")[0]) : "";
+      if (jidDigits === phone || altDigits === phone) return true;
+    }
+    return false;
+  }) || null;
+}
+
+function targetJidForContact(contact) {
+  if (!contact) return "";
+  const chat = findChatForContact(contact);
+  if (chat) return chat.jid;
+  if (contact.pnJid) return contact.pnJid;
+  if (contact.lidJid) return contact.lidJid;
+  const phone = normalizePhoneJs(contact.phone);
+  return phone ? phone + "@s.whatsapp.net" : "";
+}
+
+function isChatAllowedByScope(chat, contact) {
+  const current = settings();
+  if (current.replyScope !== "selected") return true;
+  if (contact && current.replyAllowedContactIds.includes(contact.id)) return true;
+  const phones = [
+    contact ? contact.phone : "",
+    chat && chat.jid && chat.jid.endsWith("@s.whatsapp.net") ? chat.jid.split("@")[0] : "",
+    chat && chat.altJid && chat.altJid.endsWith("@s.whatsapp.net") ? chat.altJid.split("@")[0] : ""
+  ].map(normalizePhoneJs).filter(Boolean);
+  if (current.adminPhone && phones.includes(normalizePhoneJs(current.adminPhone))) return true;
+  return phones.some((phone) => current.replyAllowedPhones.includes(phone));
+}
+
+async function syncAllowedListWithMode(contactId, mode) {
+  const current = settings();
+  const inList = current.replyAllowedContactIds.includes(contactId);
+  if ((mode === "off" || mode === "block") && inList) {
+    const nextIds = current.replyAllowedContactIds.filter((item) => item !== contactId);
+    const data = await api("PUT", "/api/settings", { ...current, replyAllowedContactIds: nextIds });
+    applyState(data, ["kontrolTop"]);
+  } else if (mode === "auto" && current.replyScope === "selected" && !inList) {
+    const nextIds = [...current.replyAllowedContactIds, contactId];
+    const data = await api("PUT", "/api/settings", { ...current, replyAllowedContactIds: nextIds });
+    applyState(data, ["kontrolTop"]);
+  }
+}
+
+async function ensureContactAutoMode(contact) {
+  if (!contact || (contact.mode !== "off" && contact.mode !== "draft")) return;
+  const data = await api("PUT", "/api/contacts/" + encodeURIComponent(contact.id), {
+    name: contact.name,
+    phone: contact.phone || "",
+    level: contact.level,
+    insideJokes: contact.insideJokes || "",
+    notes: contact.notes || "",
+    mode: "auto"
+  });
+  applyState(data, ["kontakDetail"]);
+}
+
 function toast(message) {
   const box = el("toast");
   box.textContent = message;
@@ -155,7 +241,7 @@ function toast(message) {
 }
 
 async function api(method, url, body) {
-  const options = { method, headers: {} };
+  const options = { method, headers: { "x-account-id": ui.accountId || "utama" } };
   if (body !== undefined) {
     options.headers["content-type"] = "application/json";
     options.body = JSON.stringify(body);
@@ -183,6 +269,9 @@ function settings() {
   merged.theme = savedTheme.design === "streak-wa" ? { ...DEFAULT_SETTINGS.theme, ...savedTheme } : { ...DEFAULT_SETTINGS.theme };
   if (!Array.isArray(merged.models)) merged.models = [];
   if (!Array.isArray(merged.quotaWarnPercents) || !merged.quotaWarnPercents.length) merged.quotaWarnPercents = [20, 5];
+  merged.replyScope = merged.replyScope === "selected" ? "selected" : "everyone";
+  if (!Array.isArray(merged.replyAllowedContactIds)) merged.replyAllowedContactIds = [];
+  if (!Array.isArray(merged.replyAllowedPhones)) merged.replyAllowedPhones = [];
   return merged;
 }
 
@@ -230,6 +319,11 @@ function applyState(next, force) {
   if (!next || typeof next !== "object") return;
   const incoming = next.state && typeof next.state === "object" ? next.state : next;
   S = { ...S, ...incoming };
+  if (incoming.accountId) {
+    ui.accountId = incoming.accountId;
+    localStorage.setItem("activeAccountId", ui.accountId);
+  }
+  if (!Array.isArray(S.accounts)) S.accounts = [];
   if (!Array.isArray(S.chats)) S.chats = [];
   if (!Array.isArray(S.contacts)) S.contacts = [];
   if (!Array.isArray(S.drafts)) S.drafts = [];
@@ -241,7 +335,7 @@ function applyState(next, force) {
   if (!S.usage || typeof S.usage !== "object") S.usage = { models: [], today: { total: 0, friend: 0, admin: 0 } };
   if (!S.auth || typeof S.auth !== "object") S.auth = { pinSet: false, authenticated: true };
   if (!S.backup || typeof S.backup !== "object") S.backup = { lastAt: null, files: [] };
-  if (!S.connection || typeof S.connection !== "object") S.connection = { state: "starting", qrDataUrl: null };
+  if (!S.connection || typeof S.connection !== "object") S.connection = { state: "disconnected", qrDataUrl: null };
   if (!S.rubyStatus || typeof S.rubyStatus !== "object") S.rubyStatus = { status: "", expiresAt: null };
   if (ui.selectedContactId && !contactById(ui.selectedContactId)) ui.selectedContactId = null;
   if (!ui.selectedContactId && S.contacts.length) ui.selectedContactId = S.contacts[0].id;
@@ -288,13 +382,135 @@ async function loadMessages(jid) {
 function renderAll(force) {
   applyTheme(settings().theme);
   renderAuth();
+  renderAccounts();
   renderConnection();
   renderChats();
   renderConversationHead();
   renderKontrol(force);
   renderKontak(force);
+  renderSimulasi(force);
   renderLanjutan(force);
   renderTabBadges();
+}
+
+function resizeAvatarDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("gagal baca file foto"));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("file bukan gambar valid"));
+      img.onload = () => {
+        const size = 256;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        const side = Math.min(img.width, img.height);
+        const sx = (img.width - side) / 2;
+        const sy = (img.height - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+        resolve(canvas.toDataURL("image/jpeg", 0.88));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function accountAvatarHtml(acc, sizeClass = "") {
+  const initial = ((acc.label || acc.ownerName || "A").trim().slice(0, 1) || "A").toUpperCase();
+  const inner = acc.avatarUrl
+    ? `<img class="account-avatar-img" src="${esc(acc.avatarUrl)}" alt="${esc(acc.label || "")}">`
+    : `<span class="account-avatar-fallback" ${avatarStyle(acc.label || acc.ownerName || "A")}>${esc(initial)}</span>`;
+  return `<span class="account-avatar-wrap ${sizeClass}">${inner}<span class="account-dot ${esc(acc.connectionState || "disconnected")}"></span></span>`;
+}
+
+function renderAccounts() {
+  const box = el("accountSwitcher");
+  if (!box) return;
+  const accounts = S.accounts.length ? S.accounts : [{ id: "utama", label: "Utama", ownerName: "Ruby", avatarUrl: "", hasCustomAvatar: false, connectionState: S.connection.state }];
+  const active = accounts.find((item) => item.id === ui.accountId) || accounts[0];
+  const owner = (active && active.ownerName) || "Ruby";
+  const titleEl = el("brandTitle");
+  if (titleEl) titleEl.textContent = "Bot WhatsApp " + owner;
+  box.innerHTML = accounts.map((acc) => `
+    <button type="button" class="account-pill ${acc.id === ui.accountId ? "active" : ""}" data-action="account-switch" data-id="${esc(acc.id)}">
+      ${accountAvatarHtml(acc)}
+      <span class="account-pill-label">${esc(acc.label)}</span>
+    </button>`).join("") + `<button type="button" class="account-pill add-pill" data-action="account-modal-open">+ akun</button>`;
+  const modal = el("accountModal");
+  if (modal && !modal.classList.contains("hidden") && !focusInside("accountModalList")) {
+    renderAccountModal();
+  }
+}
+
+function renderAccountModal() {
+  const list = el("accountModalList");
+  if (!list) return;
+  const accounts = S.accounts.length ? S.accounts : [{ id: "utama", label: "Utama", ownerName: "Ruby", avatarUrl: "", hasCustomAvatar: false, connectionState: S.connection.state }];
+  list.innerHTML = accounts.map((acc) => `
+    <div class="account-modal-row">
+      <div class="account-modal-top">
+        <div class="account-modal-id">
+          ${accountAvatarHtml(acc, "lg")}
+          <strong>${esc(acc.label)}</strong>
+        </div>
+        <span class="account-modal-status"><span class="account-dot ${esc(acc.connectionState || "disconnected")}"></span>${esc(CONNECTION_LABELS[acc.connectionState] || "belum tersambung")}</span>
+      </div>
+      <div class="account-modal-avatar-bar">
+        <label class="file-label small-file">ganti foto<input type="file" accept="image/*" data-acc-avatar-file="${esc(acc.id)}"></label>
+        ${acc.hasCustomAvatar ? `<button type="button" class="ghost small" data-action="account-avatar-reset" data-id="${esc(acc.id)}">reset ke PP WA</button>` : `<span class="hint">${acc.avatarUrl ? "pakai PP WhatsApp otomatis" : "otomatis ambil PP saat tersambung"}</span>`}
+      </div>
+      <div class="account-modal-inputs">
+        <input type="text" data-acc-label="${esc(acc.id)}" value="${esc(acc.label)}" placeholder="nama akun" maxlength="40">
+        <input type="text" data-acc-owner="${esc(acc.id)}" value="${esc(acc.ownerName || "Ruby")}" placeholder="nama pemilik" maxlength="40">
+      </div>
+      <div class="account-modal-actions">
+        <button type="button" class="small" data-action="account-reset-session" data-id="${esc(acc.id)}">pindai ulang</button>
+        ${acc.id !== "utama" ? `<button type="button" class="danger small" data-action="account-delete" data-id="${esc(acc.id)}">hapus</button>` : ""}
+        <button type="button" class="small" data-action="account-save" data-id="${esc(acc.id)}">simpan</button>
+      </div>
+    </div>`).join("");
+}
+
+function openAccountModal() {
+  renderAccountModal();
+  const modal = el("accountModal");
+  if (modal) {
+    modal.classList.remove("hidden");
+    modal.setAttribute("aria-hidden", "false");
+  }
+}
+
+function closeAccountModal() {
+  const modal = el("accountModal");
+  if (modal) {
+    modal.classList.add("hidden");
+    modal.setAttribute("aria-hidden", "true");
+  }
+}
+
+async function switchAccount(nextId) {
+  if (!nextId || nextId === ui.accountId) return;
+  ui.accountId = nextId;
+  localStorage.setItem("activeAccountId", nextId);
+  ui.activeJid = null;
+  ui.messages = [];
+  ui.selectedContactId = null;
+  ui.contactView = "list";
+  ui.selectMode = false;
+  ui.selectedMessages.clear();
+  ui.searchQuery = "";
+  ui.simResults = [];
+  dirtyGuards.clear();
+  draftTextCache.clear();
+  closeInfoDrawer();
+  closeChatMenu();
+  closeConvPanel();
+  document.body.classList.remove("chat-open");
+  connectEvents();
+  await loadState(["kontrolTop", "kontakAdd", "kontakDetail", "kontakMemory", "simForm", "settingsBox"]);
 }
 
 function renderAuth() {
@@ -305,31 +521,45 @@ function renderAuth() {
 }
 
 function renderConnection() {
-  el("connectionText").textContent = CONNECTION_LABELS[S.connection.state] || S.connection.state || "menghubungkan";
-  const showQr = S.connection.state === "qr" && S.connection.qrDataUrl;
+  const state = S.connection.state || "disconnected";
+  el("connectionText").textContent = CONNECTION_LABELS[state] || state;
+  const showQr = state === "qr" && S.connection.qrDataUrl;
   el("qrBox").classList.toggle("hidden", !showQr);
   if (showQr && el("qrImage").src !== S.connection.qrDataUrl) el("qrImage").src = S.connection.qrDataUrl;
   el("botBadge").textContent = S.botEnabled ? "bot nyala" : "bot mati";
   el("botBadge").classList.toggle("off", !S.botEnabled);
+  const btn = el("connectToggleBtn");
+  if (btn) {
+    const isActive = ["open", "connecting", "qr", "starting"].includes(state);
+    btn.textContent = isActive ? "putuskan" : state === "logged_out" ? "pindai ulang" : "sambungkan";
+    btn.classList.toggle("connected", isActive);
+  }
 }
 
 function renderTabBadges() {
-  const waiting = S.drafts.filter((draft) => draft.status === "pending" || !draft.status).length;
   document.querySelectorAll(".tab[data-tab], .rail-btn[data-rail]").forEach((tab) => {
     const old = tab.querySelector(".tab-count");
     if (old) old.remove();
-    if ((tab.dataset.tab === "kontrol" || tab.dataset.rail === "kontrol") && waiting > 0) {
-      const badge = document.createElement("span");
-      badge.className = "tab-count";
-      badge.textContent = waiting;
-      tab.appendChild(badge);
-    }
   });
 }
 
 function renderChats() {
-  const waiting = S.drafts.filter((draft) => draft.status === "pending" || !draft.status).length;
-  el("draftBanner").innerHTML = waiting ? `<button type="button" class="draft-banner" data-action="open-bot">${waiting} draf menunggu, ketuk buat mutusin</button>` : "";
+  if (el("draftBanner")) el("draftBanner").innerHTML = "";
+  const statusBar = el("chatStatusBar");
+  if (statusBar) {
+    const current = settings();
+    const allowedCount = current.replyAllowedContactIds.length + current.replyAllowedPhones.length;
+    const pausedCount = S.contacts.filter((item) => isContactPaused(item)).length;
+    const metaParts = [
+      current.replyScope === "selected" ? "hanya terpilih (" + allowedCount + ")" : "semua orang",
+      current.manualPauseMinutes > 0 ? "jeda " + current.manualPauseMinutes + " mnt" : "jeda mati"
+    ];
+    if (pausedCount > 0) metaParts.push(pausedCount + " jeda aktif");
+    const statusClass = S.botEnabled ? "is-on" : "is-off";
+    const statusTitle = S.botEnabled ? "bot nyala" : "bot mati";
+    const statusHint = S.botEnabled ? "balas otomatis aktif" : "tidak membalas";
+    statusBar.innerHTML = `<button type="button" class="chat-status-btn ${statusClass}" data-action="open-bot"><span class="chat-status-body"><span class="chat-status-head"><span class="chat-status-dot" aria-hidden="true"></span><strong class="chat-status-title">${statusTitle}</strong><span class="chat-status-hint">${statusHint}</span></span><span class="chat-status-meta">${esc(metaParts.join(" · "))}</span></span><span class="chat-status-arrow">&#8250;</span></button>`;
+  }
   const query = ui.search.trim().toLowerCase();
   const archivedCount = S.chats.filter((chat) => chat.archived).length;
   const chats = S.chats.filter((chat) => {
@@ -351,7 +581,7 @@ function renderChats() {
         <span class="chat-main">
           <span class="chat-name-row">
             <span class="chat-name">${esc(name)}</span>
-            ${contact && contact.mode !== "auto" ? `<span class="chip ${contact.mode === "block" ? "danger-chip" : "warn"}">${esc(MODE_LABELS[contact.mode] || contact.mode)}</span>` : ""}
+            ${contact && contact.mode !== "auto" && contact.mode !== "draft" ? `<span class="chip ${contact.mode === "block" ? "danger-chip" : "warn"}">${esc(MODE_LABELS[contact.mode] || contact.mode)}</span>` : (settings().replyScope === "selected" && !isChatAllowedByScope(chat, contact) ? `<span class="chip">tidak dipilih</span>` : (isContactPaused(contact) ? `<span class="chip warn">jeda</span>` : ""))}
           </span>
           <span class="chat-preview">${esc(chat.lastMessage || "")}</span>
         </span>
@@ -366,21 +596,97 @@ function renderChats() {
 
 function renderConversationHead() {
   const chat = S.chats.find((item) => item.jid === ui.activeJid);
-  const contact = contactForChat(chat);
-  el("activeChatName").textContent = chat ? chatDisplayName(chat) : "Kotak masuk";
-  if (!chat) {
+  const contact = chat
+    ? contactForChat(chat)
+    : (ui.activeJid ? S.contacts.find((item) => targetJidForContact(item) === ui.activeJid) || null : null);
+  const hasTarget = Boolean(chat || contact);
+  el("activeChatName").textContent = chat ? chatDisplayName(chat) : contact ? contact.name : "Kotak masuk";
+  if (!hasTarget) {
     el("activeChatMeta").textContent = "pilih chat di kiri";
-  } else if (contact) {
-    el("activeChatMeta").textContent = "level " + (LEVEL_LABELS[contact.level] || contact.level) + ", mode " + (MODE_LABELS[contact.mode] || contact.mode);
   } else {
-    el("activeChatMeta").textContent = "belum jadi kontak, " + maskPhone(chat.jid);
+    const parts = [];
+    if (contact) parts.push("level " + (LEVEL_LABELS[contact.level] || contact.level) + ", mode " + (MODE_LABELS[contact.mode] || contact.mode));
+    else parts.push("belum jadi kontak, " + maskPhone(chat.jid));
+    if (isContactPaused(contact)) parts.push("jeda sampai " + fmtTime(contact.pauseUntil));
+    if (chat && !isChatAllowedByScope(chat, contact)) parts.push("di luar daftar balas");
+    el("activeChatMeta").textContent = parts.join(" · ");
   }
   el("convMenuButton").classList.toggle("hidden", !chat);
+  if (el("chatComposer")) el("chatComposer").classList.toggle("hidden", !hasTarget);
+  const titleBox = document.querySelector(".conv-title");
+  if (titleBox) titleBox.classList.toggle("clickable", Boolean(chat));
   applyChatTheme();
+  if (el("contactInfoDrawer") && el("contactInfoDrawer").classList.contains("open")) {
+    if (chat) renderInfoKontak();
+    else closeInfoDrawer();
+  }
 }
 
-function renderMessages() {
+function mediaKindFor(message) {
+  const mime = String(message.mediaMime || "").toLowerCase();
+  const url = String(message.mediaUrl || "").toLowerCase();
+  if (mime.startsWith("video/") || /\.(mp4|webm|mov)(\?|$)/.test(url)) return "video";
+  if (mime.startsWith("audio/") || /\.(ogg|opus|mp3|m4a|aac)(\?|$)/.test(url)) return "audio";
+  return "image";
+}
+
+function renderMessageMedia(message, isSticker) {
+  if (message.viewOnce) {
+    const idKey = String(message.id);
+    const revealed = ui.revealedViewOnce.has(idKey);
+    const kind = mediaKindFor(message);
+    const badge = `<span class="view-once-badge"><span class="vo-dot">1</span>sekali lihat</span>`;
+    if (!message.mediaUrl) {
+      return `${badge}<div class="view-once-empty">media sekali lihat tidak tersimpan</div>`;
+    }
+    if (kind === "video") {
+      if (!revealed) {
+        return `
+          ${badge}
+          <button type="button" class="view-once-box blurred" data-action="view-once-toggle" data-id="${esc(idKey)}">
+            <video class="view-once-media bubble-video" src="${esc(message.mediaUrl)}" preload="metadata" muted playsinline></video>
+            <span class="view-once-overlay">ketuk untuk buka video</span>
+          </button>`;
+      }
+      return `
+        <div class="view-once-head-row">${badge}<button type="button" class="view-once-close-btn" data-action="view-once-toggle" data-id="${esc(idKey)}">tutup</button></div>
+        <div class="view-once-box revealed">
+          <video class="bubble-video" src="${esc(message.mediaUrl)}" controls playsinline></video>
+        </div>`;
+    }
+    if (kind === "audio") {
+      if (!revealed) {
+        return `
+          ${badge}
+          <button type="button" class="view-once-audio-cover" data-action="view-once-toggle" data-id="${esc(idKey)}">
+            <span>ketuk untuk dengar audio sekali lihat</span>
+          </button>`;
+      }
+      return `
+        <div class="view-once-head-row">${badge}<button type="button" class="view-once-close-btn" data-action="view-once-toggle" data-id="${esc(idKey)}">tutup</button></div>
+        <audio class="bubble-audio" src="${esc(message.mediaUrl)}" controls></audio>`;
+    }
+    if (!revealed) {
+      return `
+        ${badge}
+        <button type="button" class="view-once-box blurred" data-action="view-once-toggle" data-id="${esc(idKey)}">
+          <img class="view-once-media bubble-media" src="${esc(message.mediaUrl)}" alt="foto sekali lihat" loading="lazy">
+          <span class="view-once-overlay">ketuk untuk buka</span>
+        </button>`;
+    }
+    return `
+      <div class="view-once-head-row">${badge}<button type="button" class="view-once-close-btn" data-action="view-once-toggle" data-id="${esc(idKey)}">tutup</button></div>
+      <div class="view-once-box revealed">
+        <a class="bubble-media-link" href="${esc(message.mediaUrl)}" target="_blank" rel="noopener"><img class="bubble-media" src="${esc(message.mediaUrl)}" alt="foto sekali lihat" loading="lazy"></a>
+      </div>`;
+  }
+  if (!message.mediaUrl) return "";
+  return `<a class="bubble-media-link" href="${esc(message.mediaUrl)}" target="_blank" rel="noopener"><img class="${isSticker ? "bubble-sticker" : "bubble-media"}" src="${esc(message.mediaUrl)}" alt="${isSticker ? "stiker" : "gambar"}" loading="lazy"></a>`;
+}
+
+function renderMessages(preserveScroll = false) {
   const box = el("messageList");
+  const prevScroll = box.scrollTop;
   if (!ui.messages.length) {
     box.innerHTML = `<p class="empty">${ui.activeJid ? "belum ada pesan di chat ini" : "chat pribadi yang masuk bakal tampil di sini"}</p>`;
     return;
@@ -397,17 +703,32 @@ function renderMessages() {
     }
     const query = ui.searchQuery.trim().toLowerCase();
     const hit = query && String(message.text || "").toLowerCase().includes(query);
+    const isAdminMsg = message.fromMe && (message.senderName === "admin" || message.category === "admin");
+    const isSticker = Boolean(message.mediaUrl) && message.text === "[stiker]";
+    let displayText = message.text || "";
+    if (message.mediaUrl) {
+      if (["[gambar]", "[stiker]", "[foto sekali lihat]", "[video sekali lihat]", "[audio sekali lihat]", "[media sekali lihat]"].includes(displayText)) {
+        displayText = "";
+      } else {
+        displayText = displayText.replace(/^\[(gambar|foto sekali lihat|video sekali lihat)\]\s*/, "");
+      }
+    }
+    const mediaOnly = Boolean(message.mediaUrl) && !displayText && !message.viewOnce;
     return divider + `
-      <div class="bubble ${message.fromMe ? "me" : ""} ${ui.selectMode ? "selectable" : ""} ${ui.selectedMessages.has(message.id) ? "selected" : ""} ${hit ? "search-hit" : ""}" data-message-id="${esc(message.id)}">
+      <div class="bubble ${message.fromMe ? "me" : ""} ${mediaOnly ? "media-only" : ""} ${message.viewOnce ? "has-view-once" : ""} ${message.deletedBySender ? "deleted-remote" : ""} ${ui.selectMode ? "selectable" : ""} ${ui.selectedMessages.has(message.id) ? "selected" : ""} ${hit ? "search-hit" : ""}" data-message-id="${esc(message.id)}">
         ${ui.selectMode ? `<span class="select-dot">${ui.selectedMessages.has(message.id) ? "&#10003;" : ""}</span>` : ""}
         ${!message.fromMe && message.senderName ? `<span class="sender">${esc(message.senderName)}</span>` : ""}
-        <span class="bubble-text">${esc(message.text)}</span>
+        ${message.deletedBySender ? `<span class="bubble-deleted-note"><span class="bubble-deleted-icon">${MENU_ICONS.trash}</span>dihapus di WhatsApp</span>` : ""}
+        ${renderMessageMedia(message, isSticker)}
+        ${displayText ? `<span class="bubble-text">${esc(displayText)}</span>` : ""}
         <span class="bubble-meta">
+          ${isAdminMsg ? `<span class="bubble-admin-tag">admin</span>` : ""}
           <time>${esc(fmtTime(message.createdAt))}${message.fromMe ? ` <span class="tick">&#10003;&#10003;</span>` : ""}</time>
         </span>
       </div>`;
   }).join("");
-  if (!ui.searchQuery) box.scrollTop = box.scrollHeight;
+  if (preserveScroll || ui.selectMode) box.scrollTop = prevScroll;
+  else if (!ui.searchQuery) box.scrollTop = box.scrollHeight;
   updateSearchCount();
 }
 
@@ -452,7 +773,7 @@ function setSelectMode(on) {
   if (!on) ui.selectedMessages.clear();
   el("selectBar").classList.toggle("hidden", !on);
   updateSelectCount();
-  renderMessages();
+  renderMessages(true);
 }
 
 function updateSelectCount() {
@@ -486,14 +807,11 @@ function setPill(id, value) {
 function renderKontrol(force) {
   ensureSkeleton("pane-kontrol", `
     <div id="kontrolHead"></div>
-    <div id="draftsBox"></div>
     <div id="kontrolTop" data-guard="kontrolTop"></div>
     <div id="usageBox"></div>
-    <div id="logsBox"></div>
-    <button type="button" class="lanjutan-btn" data-action="open-lanjutan">Lanjutan, tes balasan dan pengaturan teknis</button>`);
+    <div id="logsBox"></div>`);
   renderKontrolHead();
   if (!guardBlocked("kontrolTop", force)) renderKontrolTop();
-  renderDrafts();
   renderUsage();
   renderLogs();
 }
@@ -503,10 +821,38 @@ function pageHead(label, title, sub) {
 }
 
 function renderKontrolHead() {
-  const waiting = S.drafts.filter((draft) => draft.status === "pending" || !draft.status).length;
-  const title = waiting ? `${waiting} draf <span>menunggu</span>` : `bot lagi <span>jaga</span>`;
-  const sub = waiting ? "ajakan dan topik sensitif ga dijawab bot sebelum lu putuskan" : "ga ada yang nunggu, semua aman";
-  el("kontrolHead").innerHTML = pageHead((CONNECTION_LABELS[S.connection.state] || "dashboard lokal") + (S.botEnabled ? ", bot nyala" : ", bot mati"), title, sub);
+  const title = S.botEnabled ? `bot lagi <span>jaga</span>` : `bot lagi <span>mati</span>`;
+  const sub = S.botEnabled ? "balasan langsung dikirim sesuai aturan aktif" : "nyalakan bot buat mulai balas otomatis";
+  const current = settings();
+  const today = (S.usage && S.usage.today) || {};
+  const allowedCount = current.replyAllowedContactIds.length + current.replyAllowedPhones.length;
+  const pausedCount = S.contacts.filter((item) => isContactPaused(item)).length;
+  const card = `
+    <div class="block status-card">
+      <div class="block-head">
+        <h3>Ringkasan aturan aktif</h3>
+        <button type="button" class="ghost small" data-action="open-lanjutan">ubah di pengaturan</button>
+      </div>
+      <div class="status-grid">
+        <div class="status-tile ${S.botEnabled ? "accent" : ""}">
+          <span>Status bot</span>
+          <strong>${S.botEnabled ? "nyala (langsung kirim)" : "mati"}</strong>
+        </div>
+        <div class="status-tile">
+          <span>Target balas</span>
+          <strong>${current.replyScope === "selected" ? "hanya terpilih (" + allowedCount + ")" : "semua orang"}</strong>
+        </div>
+        <div class="status-tile ${pausedCount > 0 ? "warn" : (current.manualPauseMinutes === 0 ? "accent" : "")}">
+          <span>Jeda balas manual</span>
+          <strong>${current.manualPauseMinutes > 0 ? current.manualPauseMinutes + " menit" + (pausedCount > 0 ? " (" + pausedCount + " aktif)" : "") : "mati (0 menit)"}</strong>
+        </div>
+        <div class="status-tile">
+          <span>Batas hari ini</span>
+          <strong>${esc(today.friend ?? 0)}/${esc(current.limits.friendDaily)} teman · maks ${esc(current.limits.perContactDaily)}/kontak</strong>
+        </div>
+      </div>
+    </div>`;
+  el("kontrolHead").innerHTML = pageHead((CONNECTION_LABELS[S.connection.state] || "dashboard lokal") + (S.botEnabled ? ", bot nyala" : ", bot mati"), title, sub) + card;
 }
 
 function renderKontrolTop() {
@@ -523,13 +869,37 @@ function renderKontrolTop() {
         <span class="switch"></span>
       </label>
       <div class="field">
-        <span class="field-label">Cara balas</span>
-        ${segmented("global-mode", current.globalMode === "auto" ? "auto" : "draft", [
-          { value: "auto", label: "langsung kirim" },
-          { value: "draft", label: "draf dulu" }
+        <span class="field-label">Siapa yang dibalas</span>
+        ${segmented("reply-scope", current.replyScope === "selected" ? "selected" : "everyone", [
+          { value: "everyone", label: "semua orang" },
+          { value: "selected", label: "hanya terpilih" }
         ])}
-        <span class="hint">ajakan selalu jadi draf, apa pun pilihannya</span>
+        <span class="hint">${current.replyScope === "selected" ? "cuma kontak atau nomor di bawah ini yang bakal dibalas bot" : "semua chat pribadi yang masuk bisa dibalas bot"}</span>
       </div>
+      ${current.replyScope === "selected" ? `
+      <div class="field">
+        <span class="field-label">Kontak dipilih</span>
+        <div class="preset-list">
+          ${S.contacts.map((contact) => {
+            const selected = current.replyAllowedContactIds.includes(contact.id);
+            return `<span class="preset-chip ${selected ? "active" : ""}"><button type="button" data-action="allowed-contact-toggle" data-id="${esc(contact.id)}">${esc(contact.name)}</button></span>`;
+          }).join("") || `<span class="muted">belum ada kontak tersimpan</span>`}
+        </div>
+      </div>
+      <div class="field">
+        <span class="field-label">Nomor tambahan</span>
+        <div class="preset-list">
+          ${current.replyAllowedPhones.map((phone) => `
+            <span class="preset-chip active">
+              <button type="button">+${esc(phone)}</button>
+              <button type="button" class="preset-del" data-action="allowed-phone-del" data-value="${esc(phone)}" aria-label="Hapus nomor">&#10005;</button>
+            </span>`).join("") || `<span class="muted">belum ada nomor tambahan</span>`}
+        </div>
+        <div class="row">
+          <input id="allowedPhoneInput" type="tel" maxlength="20" placeholder="contoh: 081234567890">
+          <button type="button" data-action="allowed-phone-add">tambah</button>
+        </div>
+      </div>` : ""}
     </div>
     <div class="block">
       <div class="block-head"><h3>Status lu</h3></div>
@@ -616,11 +986,119 @@ function renderUsage() {
   const usage = S.usage || { models: [], today: {} };
   const models = Array.isArray(usage.models) ? usage.models : [];
   const today = usage.today || {};
-  const thresholds = [...settings().quotaWarnPercents].map(Number).filter((item) => item > 0).sort((a, b) => b - a);
+  const current = settings();
+  const thresholds = [...current.quotaWarnPercents].map(Number).filter((item) => item > 0).sort((a, b) => b - a);
   const warnAt = thresholds[0] ?? 20;
   const lowest = models.length ? Math.min(...models.map((model) => Number(model.remainingPercent ?? 100))) : 100;
-  const quotaText = lowest <= warnAt ? `jatah balasan sisa ${Math.round(lowest)}%` : "jatah balasan aman";
-  el("usageBox").innerHTML = `<p class="summary-line">hari ini ${esc(today.total ?? 0)} balasan, ${quotaText}</p>`;
+  const quotaText = lowest <= warnAt ? `jatah kuota sisa ${Math.round(lowest)}%` : "kuota aman";
+  el("usageBox").innerHTML = `<p class="summary-line">hari ini ${esc(today.total ?? 0)}/${esc(current.limits.totalDaily)} total · ${esc(today.friend ?? 0)}/${esc(current.limits.friendDaily)} teman · maks ${esc(current.limits.perContactDaily)}/kontak · ${quotaText}</p>`;
+  renderQuotaRings();
+}
+
+function quotaSummary() {
+  const usage = S.usage || { models: [], today: {} };
+  const models = Array.isArray(usage.models) ? usage.models : [];
+  const current = settings();
+  const thresholds = [...current.quotaWarnPercents].map(Number).filter((item) => item > 0).sort((a, b) => b - a);
+  const warnFirst = thresholds[0] ?? 20;
+  const warnSecond = thresholds[1] ?? 5;
+  const pct = models.length ? Math.max(0, Math.min(100, Math.min(...models.map((model) => Number(model.remainingPercent ?? 100))))) : 100;
+  const level = pct <= warnSecond ? "danger" : (pct <= warnFirst ? "warn" : "ok");
+  return { models, today: usage.today || {}, pct, level, warnFirst, warnSecond };
+}
+
+function renderQuotaRings() {
+  const info = quotaSummary();
+  const circumference = 100.53;
+  const offset = circumference * (1 - info.pct / 100);
+  ["railQuotaProgress", "mobileQuotaProgress"].forEach((id) => {
+    const circle = el(id);
+    if (circle) circle.setAttribute("stroke-dashoffset", offset.toFixed(2));
+  });
+  ["railQuotaBtn", "mobileQuotaBtn"].forEach((id) => {
+    const btn = el(id);
+    if (!btn) return;
+    btn.classList.toggle("quota-warn", info.level === "warn");
+    btn.classList.toggle("quota-danger", info.level === "danger");
+  });
+  const pctLabel = el("railQuotaPct");
+  if (pctLabel) pctLabel.textContent = Math.round(info.pct) + "% sisa";
+  const pop = el("quotaPopover");
+  if (pop && !pop.classList.contains("hidden")) renderQuotaPopoverContent();
+}
+
+function renderQuotaPopoverContent() {
+  const pop = el("quotaPopover");
+  if (!pop) return;
+  const info = quotaSummary();
+  const rows = info.models.length ? info.models.map((model) => {
+    const pct = Math.max(0, Math.min(100, Number(model.remainingPercent ?? 100)));
+    const barClass = pct <= info.warnSecond ? "danger-bar" : (pct <= info.warnFirst ? "warn" : "");
+    return `
+      <div class="quota-pop-item">
+        <div class="quota-pop-row">
+          <strong>${esc(model.label || model.name)}</strong>
+          <span>${esc(model.usedToday ?? model.used ?? 0)}/${esc(model.dailyQuota ?? 0)} · ${Math.round(pct)}%</span>
+        </div>
+        <div class="bar ${barClass}"><span style="width:${pct}%"></span></div>
+      </div>`;
+  }).join("") : `<p class="muted">belum ada data pemakaian model hari ini</p>`;
+  pop.innerHTML = `
+    <div class="quota-pop-head">
+      <strong>Kuota model hari ini</strong>
+      <button type="button" class="ghost icon-btn" data-action="quota-popover-close" aria-label="Tutup">&#10005;</button>
+    </div>
+    <div class="quota-pop-list">${rows}</div>
+    <div class="quota-pop-foot">
+      <span>total ${esc(info.today.total ?? 0)} request</span>
+      <button type="button" class="ghost small" data-action="open-models-settings">atur model AI</button>
+    </div>`;
+}
+
+function closeQuotaPopover() {
+  const pop = el("quotaPopover");
+  if (!pop || pop.classList.contains("hidden") || pop.classList.contains("closing")) return;
+  pop.classList.add("closing");
+  setTimeout(() => {
+    pop.classList.add("hidden");
+    pop.classList.remove("closing");
+    pop.setAttribute("aria-hidden", "true");
+  }, 140);
+}
+
+function openQuotaPopover(anchor) {
+  const pop = el("quotaPopover");
+  if (!pop) return;
+  if (!pop.classList.contains("hidden")) {
+    closeQuotaPopover();
+    return;
+  }
+  renderQuotaPopoverContent();
+  pop.classList.remove("hidden", "closing");
+  pop.setAttribute("aria-hidden", "false");
+  const rect = anchor.getBoundingClientRect();
+  const isMobile = window.innerWidth <= 760;
+  if (isMobile) {
+    pop.style.left = Math.max(12, Math.min(window.innerWidth - pop.offsetWidth - 12, rect.right - pop.offsetWidth)) + "px";
+    pop.style.top = (rect.bottom + 8) + "px";
+    pop.style.bottom = "auto";
+    pop.style.transformOrigin = "top right";
+  } else {
+    pop.style.left = Math.min(window.innerWidth - pop.offsetWidth - 16, rect.right + 12) + "px";
+    pop.style.top = "auto";
+    pop.style.bottom = Math.max(16, window.innerHeight - rect.bottom) + "px";
+    pop.style.transformOrigin = "bottom left";
+  }
+}
+
+function applyRailState() {
+  document.body.classList.toggle("rail-collapsed", Boolean(ui.railCollapsed));
+  const btn = el("railToggleBtn");
+  if (btn) {
+    const label = ui.railCollapsed ? "Lebarkan sidebar" : "Kecilkan sidebar";
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("title", label);
+  }
 }
 
 function renderLogs() {
@@ -642,8 +1120,8 @@ function levelPills(id, level) {
 }
 
 function modePills(id, mode) {
-  const value = mode === "block" ? "off" : (mode || "auto");
-  return pillField(id, "Mode balas", value, ["auto", "draft", "off"].map((item) => ({ value: item, label: MODE_LABELS[item] })), "diam artinya bot ga balas orang ini sama sekali");
+  const value = mode === "block" ? "off" : mode === "draft" ? "auto" : (mode || "auto");
+  return pillField(id, "Mode balas", value, ["auto", "off"].map((item) => ({ value: item, label: MODE_LABELS[item] })), "diam artinya bot ga balas orang ini sama sekali");
 }
 
 function sliderLevel(id) {
@@ -700,14 +1178,20 @@ function renderKontakList() {
     <div class="block">
       <div class="block-head"><h3>Kontak tersimpan</h3><span class="muted">${S.contacts.length} orang</span></div>
       ${S.contacts.length ? S.contacts.map((contact) => `
-        <button type="button" class="contact-item ${contact.id === ui.selectedContactId ? "active" : ""}" data-action="contact-select" data-id="${esc(contact.id)}">
+        <div class="contact-item ${contact.id === ui.selectedContactId ? "active" : ""}">
           <span class="chat-avatar" ${avatarStyle(contact.name)}>${esc((contact.name || "?").trim().slice(0, 1).toUpperCase() || "?")}</span>
           <span class="chat-main">
-            <span class="chat-name">${esc(contact.name)}</span>
+            <span class="chat-name-row">
+              <span class="chat-name">${esc(contact.name)}</span>
+              ${S.proposals.some((item) => item.contactId === contact.id) ? `<span class="chip warn">usulan</span>` : ""}
+            </span>
             <span class="contact-sub">${esc(maskPhone(contact.phone))}, ${esc(LEVEL_LABELS[contact.level] || contact.level)}, mode ${esc(MODE_LABELS[contact.mode] || contact.mode)}</span>
           </span>
-          ${S.proposals.some((item) => item.contactId === contact.id) ? `<span class="chip warn">usulan</span>` : ""}
-        </button>`).join("") : `<p class="muted">belum ada kontak</p>`}
+          <div class="contact-actions">
+            <button type="button" class="small contact-chat-btn" data-action="contact-open-chat" data-id="${esc(contact.id)}">buka chat</button>
+            <button type="button" class="small" data-action="contact-select" data-id="${esc(contact.id)}">edit kontak</button>
+          </div>
+        </div>`).join("") : `<p class="muted">belum ada kontak</p>`}
     </div>`;
 }
 
@@ -746,6 +1230,7 @@ function renderKontakDetail() {
       ${!contact.pnJid && !contact.lidJid ? `<p class="muted">kontak ini belum nyambung, persona mungkin belum kepakai sampai dia chat duluan</p>` : ""}
       <div class="row wrap">
         <button type="submit" class="primary">simpan kontak</button>
+        <button type="button" class="contact-chat-btn" data-action="contact-open-chat" data-id="${esc(contact.id)}">buka chat</button>
         <button type="button" data-action="contact-test" data-id="${esc(contact.id)}">tes persona</button>
         <button type="button" class="danger" data-action="contact-delete" data-id="${esc(contact.id)}">hapus kontak</button>
       </div>
@@ -797,17 +1282,23 @@ function renderKontakMemory() {
     </div>`;
 }
 
-function renderLanjutan(force) {
-  ensureSkeleton("pane-lanjutan", `
-    <div id="lanjutanHead"></div>
+function renderSimulasi(force) {
+  ensureSkeleton("pane-simulasi", `
+    <div id="simulasiHead"></div>
     <div id="simHead"></div>
     <div id="simForm" data-guard="simForm"></div>
     <div id="simResults"></div>
-    <div id="simExamples"></div>
+    <div id="simExamples"></div>`);
+  el("simulasiHead").innerHTML = pageHead("tes tanpa kirim", `simu<span>lasi</span>`, "coba balasan bot dan bandingkan level tanpa ngirim WhatsApp");
+  renderSimulator(force);
+}
+
+function renderLanjutan(force) {
+  ensureSkeleton("pane-lanjutan", `
+    <div id="lanjutanHead"></div>
     <div id="settingsHead"></div>
     <div id="settingsBox" data-guard="settingsBox"></div>`);
-  el("lanjutanHead").innerHTML = pageHead("jarang disentuh", `lanjut<span>an</span>`, "tes balasan dan pengaturan teknis, semua di sini");
-  renderSimulator(force);
+  el("lanjutanHead").innerHTML = pageHead("pengaturan teknis", `penga<span>turan</span>`, "atur perilaku balas, batas harian, model AI, tema, backup, dan PIN");
   renderPengaturan(force);
 }
 
@@ -945,10 +1436,14 @@ function renderPengaturan(force) {
   const warn = [...current.quotaWarnPercents].map(Number).sort((a, b) => b - a);
   const theme = current.theme;
   const backupFiles = S.backup && Array.isArray(S.backup.files) ? S.backup.files : [];
+  const activeModelNames = current.models.filter((item) => item.enabled).map((item) => item.label || item.name).filter(Boolean).join(", ") || "belum ada";
+  const behaviorPreview = `jeda manual ${current.manualPauseMinutes ? current.manualPauseMinutes + " mnt" : "mati"} · jeda ${Math.round(current.replyDelayMinMs / 1000)}-${Math.round(current.replyDelayMaxMs / 1000)} dtk · konteks ${current.contextMessages}`;
+  const limitPreview = `teman ${current.limits.friendDaily} · kontak ${current.limits.perContactDaily} · total ${current.limits.totalDaily}`;
+  const themePreview = `${theme.preset || "wa-light"} · ${theme.mode === "dark" ? "gelap" : "terang"}`;
   el("settingsBox").innerHTML = `
     <form data-form="settings">
       <details class="block fold">
-        <summary>Perilaku balas</summary>
+        <summary><span class="fold-label"><span>Perilaku balas</span><span class="fold-preview">${esc(behaviorPreview)}</span></span></summary>
         <div class="grid-2">
           ${numberField("setDelayMin", "Jeda balas minimum (detik)", Math.round(current.replyDelayMinMs / 1000), "bot nunggu dulu biar ga kaya robot", 0, 120)}
           ${numberField("setDelayMax", "Jeda balas maksimum (detik)", Math.round(current.replyDelayMaxMs / 1000), "acak di antara dua angka ini", 0, 180)}
@@ -960,9 +1455,9 @@ function renderPengaturan(force) {
         ${switchField("setReadReceipts", "Tanda dibaca", "centang biru pas bot baca pesan", current.readReceipts)}
         ${switchField("setTyping", "Indikator mengetik", "tampil lagi mengetik sebelum balas", current.typingIndicator)}
         ${switchField("setSplitBubbles", "Pecah bubble", "balasan panjang dipecah jadi beberapa bubble", current.splitBubbles)}
-        ${selectField("setHoldBehavior", "Kalau ada ajakan ketemuan atau telepon", current.holdBehavior, [
-          { value: "draft", label: "jadi draf, lu yang putuskan" },
-          { value: "silent", label: "diam, ga dibalas" }
+        ${selectField("setHoldBehavior", "Kalau ada ajakan ketemuan atau telepon", current.holdBehavior === "reply" ? "reply" : "silent", [
+          { value: "silent", label: "diam, ga dibalas" },
+          { value: "reply", label: "tetap balas normal" }
         ])}
         ${selectField("setGroupMode", "Pesan grup", current.groupMode, [
           { value: "ignore", label: "abaikan total" },
@@ -978,7 +1473,7 @@ function renderPengaturan(force) {
         </div>
       </details>
       <details class="block fold">
-        <summary>Batas request harian</summary>
+        <summary><span class="fold-label"><span>Batas request harian</span><span class="fold-preview">${esc(limitPreview)}</span></span></summary>
         <div class="grid-2">
           ${numberField("setLimitFriend", "Semua teman", current.limits.friendDaily, "", 0, 100000)}
           ${numberField("setLimitPerContact", "Per kontak", current.limits.perContactDaily, "", 0, 100000)}
@@ -989,49 +1484,77 @@ function renderPengaturan(force) {
           ${numberField("setWarnFirst", "Peringatan kuota pertama (sisa %)", warn[0] ?? 20, "", 1, 99)}
           ${numberField("setWarnSecond", "Peringatan kuota kedua (sisa %)", warn[1] ?? 5, "", 1, 99)}
         </div>
-        ${selectField("setLowQuotaMode", "Kalau kuota hampir habis", current.lowQuotaMode, [
+        ${selectField("setLowQuotaMode", "Kalau kuota hampir habis", current.lowQuotaMode === "draft" ? "normal" : current.lowQuotaMode, [
           { value: "normal", label: "tetap normal" },
-          { value: "draft", label: "semua jadi draf" },
           { value: "stop", label: "berhenti balas" },
           { value: "selected", label: "cuma super akrab dan nomor kedua lu" }
         ])}
         ${switchField("setLearning", "Auto learning", "bot ngusulin ingatan baru dari obrolan, tetap lu yang setujui", current.learningEnabled)}
       </details>
       <details class="block fold">
-        <summary>Model AI</summary>
+        <summary><span class="fold-label"><span>Model AI</span><span class="fold-preview">${esc(activeModelNames)}</span></span></summary>
+        ${(() => {
+          const w0 = Math.max(0, Number(models[0].weight) || 0);
+          const w1 = Math.max(0, Number(models[1].weight) || 0);
+          const totalW = w0 + w1;
+          const splitVal = totalW > 0 ? Math.min(100, Math.max(0, Math.round(((w0 / totalW) * 100) / 5) * 5)) : 70;
+          const m0Label = models[0].label || models[0].name || "Model 1";
+          const m1Label = models[1].label || models[1].name || "Model 2";
+          const bothOn = Boolean(models[0].enabled && models[1].enabled);
+          const m0Pct = bothOn ? splitVal : models[0].enabled ? 100 : 0;
+          const m1Pct = bothOn ? 100 - splitVal : models[1].enabled ? 100 : 0;
+          const badgeText = bothOn ? "total 100%" : (models[0].enabled || models[1].enabled) ? "100% otomatis" : "semua mati";
+          return `
+            <div class="model-split-card">
+              <div class="slider-head">
+                <label for="modelSplitSlider">Pembagian panggil model</label>
+                <strong class="slider-val" id="modelSplitStatus">${esc(badgeText)}</strong>
+              </div>
+              <div class="split-labels">
+                <div class="split-side left">
+                  <span id="splitLabel0">${esc(m0Label)}</span>
+                  <strong class="slider-val" id="splitPct0">${m0Pct}%</strong>
+                </div>
+                <div class="split-side right">
+                  <strong class="slider-val split-val-alt" id="splitPct1">${m1Pct}%</strong>
+                  <span id="splitLabel1">${esc(m1Label)}</span>
+                </div>
+              </div>
+              <input id="modelSplitSlider" class="custom-slider split-slider" type="range" min="0" max="100" step="5" value="${splitVal}" ${bothOn ? "" : "disabled"} style="--split:${m0Pct}%">
+              <span class="hint" id="modelSplitHint">${bothOn ? `geser buat atur rasio, saat ini ${esc(m0Label)} ${m0Pct}% dan ${esc(m1Label)} ${m1Pct}%` : (models[0].enabled || models[1].enabled) ? "cuma 1 model aktif, semua panggilan masuk ke model itu" : "nyalakan minimal 1 model di bawah"}</span>
+            </div>`;
+        })()}
         ${models.map((model, index) => `
-          <div class="model-card" data-model-row="${index}">
-            <div class="block-head"><strong>Model ${index + 1}</strong></div>
-            <div class="grid-2">
-              <div class="field">
-                <label>Nama model</label>
-                <input class="m-name" type="text" value="${esc(model.name || "")}" placeholder="nama teknis model">
+          <div class="model-card compact" data-model-row="${index}">
+            <div class="model-row-head">
+              <div class="model-row-meta">
+                <strong id="modelTitle${index}">${esc(model.label || model.name || `Model ${index + 1}`)}</strong>
+                <span class="quota-fixed-badge">${esc(model.dailyQuota ?? 500)}/hari (free tier)</span>
               </div>
-              <div class="field">
-                <label>Label tampil</label>
-                <input class="m-label" type="text" value="${esc(model.label || "")}" placeholder="nama enak dibaca">
-              </div>
+              <label class="switch-inline">
+                <span>Aktif</span>
+                <input class="m-enabled" data-model-index="${index}" type="checkbox" ${model.enabled ? "checked" : ""}>
+                <span class="switch"></span>
+              </label>
             </div>
-            <div class="grid-2">
-              <div class="field">
-                <label>Bobot</label>
-                <input class="m-weight" type="number" min="0" max="100" value="${esc(model.weight ?? 1)}">
-                <span class="hint">makin besar makin sering dipilih</span>
+            <input class="m-quota" type="hidden" value="${esc(model.dailyQuota ?? 500)}">
+            <details class="fold-inline">
+              <summary>ubah nama model</summary>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Nama model</label>
+                  <input class="m-name" type="text" value="${esc(model.name || "")}" placeholder="nama teknis model">
+                </div>
+                <div class="field">
+                  <label>Label tampil</label>
+                  <input class="m-label" data-model-title-for="${index}" type="text" value="${esc(model.label || "")}" placeholder="nama enak dibaca">
+                </div>
               </div>
-              <div class="field">
-                <label>Kuota harian</label>
-                <input class="m-quota" type="number" min="0" max="1000000" value="${esc(model.dailyQuota ?? 100)}">
-              </div>
-            </div>
-            <label class="switch-row">
-              <span class="switch-text"><strong>Aktif</strong><small>model ini ikut dipakai</small></span>
-              <input class="m-enabled" type="checkbox" ${model.enabled ? "checked" : ""}>
-              <span class="switch"></span>
-            </label>
+            </details>
           </div>`).join("")}
       </details>
       <details class="block fold">
-        <summary>Tema</summary>
+        <summary><span class="fold-label"><span>Tema</span><span class="fold-preview">${esc(themePreview)}</span></span></summary>
         <div class="grid-2">
           ${selectField("setThemePreset", "Preset", theme.preset, [
             { value: "wa-dark", label: "WA Dark" },
@@ -1066,7 +1589,7 @@ function renderPengaturan(force) {
         <p class="muted">backup terakhir: ${esc(fmtDateTime(S.backup ? S.backup.lastAt : null))}</p>
         <div class="row wrap">
           <button type="button" data-action="backup-run">backup sekarang</button>
-          <a class="button-link" href="/api/backup/download">unduh backup</a>
+          <a class="button-link" href="/api/backup/download?account=${encodeURIComponent(ui.accountId || "utama")}">unduh backup</a>
           <label class="file-label">pulihkan dari file<input id="restoreFile" type="file" accept="application/json,.json"></label>
         </div>
       </details>
@@ -1093,18 +1616,55 @@ function numValue(id, fallback) {
   return Number.isFinite(value) ? value : fallback;
 }
 
+function syncModelSplitUI() {
+  const slider = el("modelSplitSlider");
+  if (!slider) return;
+  const rows = [...document.querySelectorAll("[data-model-row]")];
+  const getLabel = (idx) => {
+    const row = rows[idx];
+    if (!row) return `Model ${idx + 1}`;
+    return row.querySelector(".m-label").value.trim() || row.querySelector(".m-name").value.trim() || `Model ${idx + 1}`;
+  };
+  const m0On = rows[0] ? rows[0].querySelector(".m-enabled").checked : false;
+  const m1On = rows[1] ? rows[1].querySelector(".m-enabled").checked : false;
+  const m0Label = getLabel(0);
+  const m1Label = getLabel(1);
+  const bothOn = m0On && m1On;
+  const rawVal = Math.min(100, Math.max(0, Number(slider.value) || 0));
+  const m0Pct = bothOn ? rawVal : m0On ? 100 : 0;
+  const m1Pct = bothOn ? 100 - rawVal : m1On ? 100 : 0;
+  slider.disabled = !bothOn;
+  slider.style.setProperty("--split", `${m0Pct}%`);
+  if (el("splitLabel0")) el("splitLabel0").textContent = m0Label;
+  if (el("splitLabel1")) el("splitLabel1").textContent = m1Label;
+  if (el("modelTitle0")) el("modelTitle0").textContent = m0Label;
+  if (el("modelTitle1")) el("modelTitle1").textContent = m1Label;
+  if (el("splitPct0")) el("splitPct0").textContent = `${m0Pct}%`;
+  if (el("splitPct1")) el("splitPct1").textContent = `${m1Pct}%`;
+  if (el("modelSplitStatus")) el("modelSplitStatus").textContent = bothOn ? "total 100%" : (m0On || m1On) ? "100% otomatis" : "semua mati";
+  if (el("modelSplitHint")) el("modelSplitHint").textContent = bothOn ? `geser buat atur rasio, saat ini ${m0Label} ${m0Pct}% dan ${m1Label} ${m1Pct}%` : (m0On || m1On) ? "cuma 1 model aktif, semua panggilan masuk ke model itu" : "nyalakan minimal 1 model di bawah";
+}
+
 function collectSettings() {
   const current = settings();
-  const models = [...document.querySelectorAll("[data-model-row]")].map((row) => ({
-    name: row.querySelector(".m-name").value.trim(),
-    label: row.querySelector(".m-label").value.trim(),
-    weight: Math.max(0, Number(row.querySelector(".m-weight").value) || 0),
-    enabled: row.querySelector(".m-enabled").checked,
-    dailyQuota: Math.max(0, Math.round(Number(row.querySelector(".m-quota").value) || 0))
-  })).filter((model) => model.name);
+  const slider = el("modelSplitSlider");
+  const splitVal = slider ? Math.min(100, Math.max(0, Math.round(Number(slider.value) || 0))) : 70;
+  const models = [...document.querySelectorAll("[data-model-row]")].map((row, index) => {
+    const fallbackWeight = index === 0 ? splitVal : index === 1 ? 100 - splitVal : 0;
+    return {
+      name: row.querySelector(".m-name").value.trim(),
+      label: row.querySelector(".m-label").value.trim(),
+      weight: fallbackWeight,
+      enabled: row.querySelector(".m-enabled").checked,
+      dailyQuota: Math.max(0, Math.round(Number(row.querySelector(".m-quota").value) || 0))
+    };
+  }).filter((model) => model.name);
   return {
     ...current,
-    globalMode: current.globalMode,
+    globalMode: "auto",
+    replyScope: current.replyScope,
+    replyAllowedContactIds: current.replyAllowedContactIds,
+    replyAllowedPhones: current.replyAllowedPhones,
     replyDelayMinMs: Math.max(0, Math.round(numValue("setDelayMin", 3) * 1000)),
     replyDelayMaxMs: Math.max(0, Math.round(numValue("setDelayMax", 9) * 1000)),
     mergeWindowMs: Math.max(0, Math.round(numValue("setMergeWindow", 4) * 1000)),
@@ -1224,7 +1784,7 @@ const actions = {
   },
   "contact-test": async (target) => {
     const contact = contactById(target.dataset.id);
-    openPanel("lanjutan");
+    openPanel("simulasi");
     dirtyGuards.delete("simForm");
     renderSimulator(["simForm"]);
     if (contact) {
@@ -1240,6 +1800,7 @@ const actions = {
   },
   "chat-open": async (target) => {
     ui.activeJid = target.dataset.jid;
+    closeInfoDrawer();
     document.body.classList.add("chat-open");
     renderChats();
     renderConversationHead();
@@ -1251,6 +1812,40 @@ const actions = {
   },
   "global-mode": async (target) => {
     await saveSettings({ ...settings(), globalMode: target.dataset.value }, ["kontrolTop"], "cara balas diganti");
+  },
+  "reply-scope": async (target) => {
+    const nextScope = target.dataset.value === "selected" ? "selected" : "everyone";
+    await saveSettings({ ...settings(), replyScope: nextScope }, ["kontrolTop"], nextScope === "selected" ? "mode hanya terpilih aktif" : "mode semua orang aktif");
+  },
+  "allowed-contact-toggle": async (target) => {
+    const id = Number(target.dataset.id);
+    if (!Number.isFinite(id) || id <= 0) return;
+    const current = settings();
+    const exists = current.replyAllowedContactIds.includes(id);
+    const nextIds = exists
+      ? current.replyAllowedContactIds.filter((item) => item !== id)
+      : [...current.replyAllowedContactIds, id];
+    await saveSettings({ ...current, replyAllowedContactIds: nextIds }, ["kontrolTop"], exists ? "kontak dihapus dari daftar" : "kontak ditambah ke daftar");
+    if (!exists) await ensureContactAutoMode(contactById(id));
+  },
+  "allowed-phone-add": async () => {
+    const field = el("allowedPhoneInput");
+    const raw = field ? field.value.replace(/\D/g, "").replace(/^0/, "62") : "";
+    if (!raw || raw.length < 8) {
+      toast("nomor belum valid");
+      return;
+    }
+    const current = settings();
+    if (current.replyAllowedPhones.includes(raw)) {
+      toast("nomor itu sudah ada");
+      return;
+    }
+    await saveSettings({ ...current, replyAllowedPhones: [...current.replyAllowedPhones, raw] }, ["kontrolTop"], "nomor ditambah ke daftar");
+  },
+  "allowed-phone-del": async (target) => {
+    const current = settings();
+    const nextPhones = current.replyAllowedPhones.filter((item) => item !== target.dataset.value);
+    await saveSettings({ ...current, replyAllowedPhones: nextPhones }, ["kontrolTop"], "nomor dihapus dari daftar");
   },
   "status-save": async () => {
     const minutes = el("statusMinutes").value ? Number(el("statusMinutes").value) : null;
@@ -1305,6 +1900,34 @@ const actions = {
     draftTextCache.delete(String(target.dataset.id));
     applyState(data, []);
     toast("draf ditolak");
+  },
+  "contact-open-chat": async (target) => {
+    const contact = contactById(target.dataset.id);
+    if (!contact) return;
+    const chat = findChatForContact(contact);
+    const jid = targetJidForContact(contact);
+    if (!jid) {
+      toast("kontak belum punya nomor atau chat");
+      return;
+    }
+    openPanel("chat");
+    ui.activeJid = jid;
+    closeInfoDrawer();
+    document.body.classList.add("chat-open");
+    renderChats();
+    renderConversationHead();
+    if (chat) {
+      await loadMessages(jid);
+      await runAction(async () => {
+        const data = await api("POST", "/api/read", { jid });
+        if (data) applyState(data, []);
+      });
+    } else {
+      ui.messages = [];
+      renderMessages();
+      const input = el("chatComposerInput");
+      if (input) input.focus();
+    }
   },
   "contact-select": async (target) => {
     ui.selectedContactId = target.dataset.id;
@@ -1457,6 +2080,123 @@ const actions = {
     const data = await api("POST", "/api/logout", {});
     applyState(data, []);
     toast("sudah keluar");
+  },
+  "account-switch": async (target) => {
+    await switchAccount(target.dataset.id);
+  },
+  "connection-toggle": async (target) => {
+    const state = S.connection.state;
+    const isActive = ["open", "connecting", "qr", "starting"].includes(state);
+    target.disabled = true;
+    try {
+      if (state === "logged_out") {
+        const data = await api("POST", "/api/accounts/" + encodeURIComponent(ui.accountId || "utama") + "/reset-session", {});
+        if (data && Array.isArray(data.accounts)) S.accounts = data.accounts;
+        await refreshState();
+        toast("sesi direset, tunggu QR baru");
+      } else {
+        const endpoint = isActive ? "/api/connection/disconnect" : "/api/connection/connect";
+        const data = await api("POST", endpoint, {});
+        applyState(data, []);
+        toast(isActive ? "koneksi diputus, sesi tetap aman" : "menghubungkan ke WhatsApp");
+      }
+    } finally {
+      target.disabled = false;
+    }
+  },
+  "account-modal-open": async () => {
+    openAccountModal();
+  },
+  "account-modal-close": async () => {
+    closeAccountModal();
+  },
+  "account-save": async (target) => {
+    const id = target.dataset.id;
+    const labelField = document.querySelector(`[data-acc-label="${CSS.escape(id)}"]`);
+    const ownerField = document.querySelector(`[data-acc-owner="${CSS.escape(id)}"]`);
+    const label = labelField ? labelField.value.trim() : "";
+    const ownerName = ownerField ? ownerField.value.trim() : "Ruby";
+    if (!label) {
+      toast("nama akun ga boleh kosong");
+      return;
+    }
+    const data = await api("PUT", "/api/accounts/" + encodeURIComponent(id), { label, ownerName });
+    if (data && Array.isArray(data.accounts)) S.accounts = data.accounts;
+    renderAccounts();
+    renderAccountModal();
+    toast("akun disimpan");
+  },
+  "account-delete": async (target) => {
+    const id = target.dataset.id;
+    if (!window.confirm("hapus akun ini beserta semua chat, kontak, dan sesinya?")) return;
+    const data = await api("DELETE", "/api/accounts/" + encodeURIComponent(id));
+    if (data && Array.isArray(data.accounts)) S.accounts = data.accounts;
+    if (ui.accountId === id) {
+      await switchAccount("utama");
+    } else {
+      renderAccounts();
+    }
+    renderAccountModal();
+    toast("akun dihapus");
+  },
+  "account-reset-session": async (target) => {
+    const id = target.dataset.id;
+    if (!window.confirm("reset sesi WhatsApp akun ini dan pindai QR ulang? chat dan kontak tetap aman")) return;
+    target.disabled = true;
+    try {
+      const data = await api("POST", "/api/accounts/" + encodeURIComponent(id) + "/reset-session", {});
+      if (data && Array.isArray(data.accounts)) S.accounts = data.accounts;
+      closeAccountModal();
+      if (ui.accountId !== id) {
+        await switchAccount(id);
+      } else {
+        await refreshState();
+      }
+      toast("sesi direset, tunggu QR baru");
+    } finally {
+      target.disabled = false;
+    }
+  },
+  "account-avatar-reset": async (target) => {
+    const id = target.dataset.id;
+    const data = await api("DELETE", "/api/accounts/" + encodeURIComponent(id) + "/avatar");
+    if (data && Array.isArray(data.accounts)) S.accounts = data.accounts;
+    renderAccounts();
+    renderAccountModal();
+    toast("foto dikembalikan ke PP WhatsApp");
+  },
+  "view-once-toggle": async (target) => {
+    const id = String(target.dataset.id || "");
+    if (!id) return;
+    if (ui.revealedViewOnce.has(id)) ui.revealedViewOnce.delete(id);
+    else ui.revealedViewOnce.add(id);
+    renderMessages(true);
+  },
+  "rail-toggle": async () => {
+    ui.railCollapsed = !ui.railCollapsed;
+    localStorage.setItem("railCollapsed", ui.railCollapsed ? "1" : "0");
+    applyRailState();
+    closeQuotaPopover();
+  },
+  "quota-popover-toggle": async (target) => {
+    openQuotaPopover(target);
+  },
+  "quota-popover-close": async () => {
+    closeQuotaPopover();
+  },
+  "open-models-settings": async () => {
+    closeQuotaPopover();
+    openPanel("lanjutan");
+    const folds = [...document.querySelectorAll("#settingsBox details.fold")];
+    const modelFold = folds[2];
+    if (modelFold) {
+      modelFold.open = true;
+      const scroller = modelFold.closest(".tab-body");
+      if (scroller) {
+        const targetTop = scroller.scrollTop + (modelFold.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - 16;
+        scroller.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+      }
+    }
   }
 };
 
@@ -1497,15 +2237,17 @@ const forms = {
   "contact-edit": async () => {
     const contact = contactById(ui.selectedContactId);
     if (!contact) return;
+    const nextMode = el("editContactMode").value;
     const data = await api("PUT", "/api/contacts/" + encodeURIComponent(contact.id), {
       name: el("editContactName").value.trim(),
       phone: el("editContactPhone").value.trim(),
       level: sliderLevel("editContactLevel"),
       insideJokes: el("editContactJokes").value,
       notes: el("editContactNotes").value,
-      mode: el("editContactMode").value
+      mode: nextMode
     });
     applyState(data, ["kontakDetail"]);
+    await syncAllowedListWithMode(contact.id, nextMode);
     toast("kontak disimpan");
   },
   "memory-add": async () => {
@@ -1522,6 +2264,27 @@ const forms = {
   },
   "settings": async () => {
     await saveSettings(collectSettings(), ["settingsBox", "kontrolTop"], "pengaturan disimpan");
+  },
+  "account-add": async () => {
+    const labelField = el("newAccountLabel");
+    const ownerField = el("newAccountOwner");
+    const label = labelField ? labelField.value.trim() : "";
+    const ownerName = ownerField && ownerField.value.trim() ? ownerField.value.trim() : "Ruby";
+    if (!label) {
+      toast("isi nama akun dulu");
+      return;
+    }
+    const data = await api("POST", "/api/accounts", { label, ownerName });
+    if (labelField) labelField.value = "";
+    if (ownerField) ownerField.value = "";
+    if (data && Array.isArray(data.accounts)) S.accounts = data.accounts;
+    closeAccountModal();
+    if (data && data.account && data.account.id) {
+      await switchAccount(data.account.id);
+    } else {
+      renderAccounts();
+    }
+    toast("akun baru dibuat, klik sambungkan buat scan QR");
   }
 };
 
@@ -1549,7 +2312,9 @@ function openChatMenu(jid, x, y) {
   const menu = document.createElement("div");
   menu.id = "chatMenu";
   menu.className = "chat-menu";
-  const modeRow = contact ? `<div class="chat-menu-label">mode balas ${esc(contact.name)}</div><div class="chat-menu-modes">${["auto", "draft", "off"].map((mode) => `<button type="button" class="${contact.mode === mode || (mode === "off" && contact.mode === "block") ? "active" : ""}" data-menu-mode="${mode}">${MODE_LABELS[mode]}</button>`).join("")}</div>` : "";
+  const baseMode = contact ? (contact.mode === "block" ? "off" : contact.mode === "draft" ? "auto" : contact.mode) : "";
+  const normMode = contact && settings().replyScope === "selected" && !isChatAllowedByScope(chat, contact) ? "off" : baseMode;
+  const modeRow = contact ? `<div class="chat-menu-label">mode balas ${esc(contact.name)}</div><div class="chat-menu-modes">${["auto", "off"].map((mode) => `<button type="button" class="${normMode === mode ? "active" : ""}" data-menu-mode="${mode}">${MODE_LABELS[mode]}</button>`).join("")}</div>` : "";
   menu.innerHTML = `
     <button type="button" data-menu="open"><span class="menu-icon">${MENU_ICONS.open}</span>buka chat</button>
     <button type="button" data-menu="persona"><span class="menu-icon">${MENU_ICONS.persona}</span>${contact ? "edit persona" : "jadikan kontak"}</button>
@@ -1568,16 +2333,18 @@ function openChatMenu(jid, x, y) {
     const button = event.target.closest("[data-menu]");
     if (modeButton && contact) {
       closeChatMenu();
+      const nextMode = modeButton.dataset.menuMode;
       const data = await api("PUT", "/api/contacts/" + contact.id, {
         name: contact.name,
         phone: contact.phone || "",
         level: contact.level,
         insideJokes: contact.insideJokes || "",
         notes: contact.notes || "",
-        mode: modeButton.dataset.menuMode
+        mode: nextMode
       });
-      if (data && data.state) applyState(data.state);
-      toast("mode balas " + contact.name + " jadi " + MODE_LABELS[modeButton.dataset.menuMode]);
+      applyState(data);
+      await syncAllowedListWithMode(contact.id, nextMode);
+      toast("mode balas " + contact.name + " jadi " + MODE_LABELS[nextMode]);
       return;
     }
     if (!button) return;
@@ -1585,6 +2352,7 @@ function openChatMenu(jid, x, y) {
     closeChatMenu();
     if (action === "open") {
       ui.activeJid = jid;
+      closeInfoDrawer();
       document.body.classList.add("chat-open");
       openPanel("chat");
       renderChats();
@@ -1641,6 +2409,7 @@ document.addEventListener("touchmove", () => clearTimeout(chatPressTimer));
 
 document.addEventListener("click", (event) => {
   if (!event.target.closest("#chatMenu")) closeChatMenu();
+  if (!event.target.closest("#quotaPopover") && !event.target.closest("[data-action='quota-popover-toggle']")) closeQuotaPopover();
   const target = event.target.closest("[data-action]");
   if (!target) return;
   const handler = actions[target.dataset.action];
@@ -1658,6 +2427,13 @@ document.addEventListener("submit", (event) => {
 document.addEventListener("input", (event) => {
   const guard = event.target.closest("[data-guard]");
   if (guard) dirtyGuards.add(guard.dataset.guard);
+  if (event.target.id === "modelSplitSlider" || event.target.classList.contains("m-label") || event.target.classList.contains("m-name")) {
+    syncModelSplitUI();
+  }
+  if (event.target.dataset && event.target.dataset.sliderTarget) {
+    const badge = document.querySelector(`[data-val-for="${CSS.escape(event.target.dataset.sliderTarget)}"]`);
+    if (badge) badge.textContent = event.target.value;
+  }
   if (event.target.id === "chatSearch") {
     ui.search = event.target.value;
     renderChats();
@@ -1675,6 +2451,22 @@ document.addEventListener("input", (event) => {
 document.addEventListener("change", (event) => {
   const guard = event.target.closest("[data-guard]");
   if (guard) dirtyGuards.add(guard.dataset.guard);
+  if (event.target.classList.contains("m-enabled")) {
+    syncModelSplitUI();
+  }
+  if (event.target.dataset && event.target.dataset.accAvatarFile && event.target.files.length) {
+    const id = event.target.dataset.accAvatarFile;
+    const file = event.target.files[0];
+    event.target.value = "";
+    void runAction(async () => {
+      const dataUrl = await resizeAvatarDataUrl(file);
+      const data = await api("POST", "/api/accounts/" + encodeURIComponent(id) + "/avatar", { dataUrl });
+      if (data && Array.isArray(data.accounts)) S.accounts = data.accounts;
+      renderAccounts();
+      renderAccountModal();
+      toast("foto akun disimpan");
+    });
+  }
   if (event.target.id === "botSwitch") {
     const enabled = event.target.checked;
     void runAction(async () => {
@@ -1708,6 +2500,10 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     void runAction(() => actions["preset-add"]());
   }
+  if (event.key === "Enter" && event.target.id === "allowedPhoneInput") {
+    event.preventDefault();
+    void runAction(() => actions["allowed-phone-add"]());
+  }
   if (event.key === "Escape") closeDrawer();
 });
 
@@ -1731,7 +2527,10 @@ document.querySelectorAll(".bottom-nav button").forEach((button) => {
   });
 });
 el("drawerBackdrop").addEventListener("click", closeDrawer);
-el("backButton").addEventListener("click", () => document.body.classList.remove("chat-open"));
+el("backButton").addEventListener("click", () => {
+  closeInfoDrawer();
+  document.body.classList.remove("chat-open");
+});
 function openPersonaForActiveChat() {
   const chat = S.chats.find((item) => item.jid === ui.activeJid);
   const contact = contactForChat(chat);
@@ -1778,23 +2577,130 @@ function closeConvPanel() {
   el("convPanel").innerHTML = "";
 }
 
-function openInfoKontak() {
+function closeInfoDrawer() {
+  const drawer = el("contactInfoDrawer");
+  const backdrop = el("infoDrawerBackdrop");
+  if (drawer) {
+    drawer.classList.remove("open");
+    drawer.setAttribute("aria-hidden", "true");
+  }
+  if (backdrop) {
+    backdrop.classList.remove("open");
+    backdrop.setAttribute("aria-hidden", "true");
+  }
+}
+
+function renderInfoKontak() {
   const chat = S.chats.find((item) => item.jid === ui.activeJid);
-  if (!chat) return;
+  const drawer = el("contactInfoDrawer");
+  if (!chat || !drawer) return false;
   const contact = contactForChat(chat);
-  const panel = el("convPanel");
-  panel.innerHTML = `
-    <div class="conv-panel-head"><strong>info kontak</strong><button type="button" class="ghost icon-btn" data-conv-close aria-label="Tutup">&#10005;</button></div>
-    <div class="info-rows">
-      <div><span>nama</span><strong>${esc(chatDisplayName(chat))}</strong></div>
-      <div><span>nomor</span><strong>${esc(contact && contact.phone ? "+" + contact.phone : maskPhone(chat.jid))}</strong></div>
-      ${contact ? `<div><span>level</span><strong>${esc(LEVEL_LABELS[contact.level] || contact.level)}</strong></div>
-      <div><span>mode balas</span><strong>${esc(MODE_LABELS[contact.mode] || contact.mode)}</strong></div>
-      ${contact.insideJokes ? `<div><span>inside joke</span><strong>${esc(contact.insideJokes)}</strong></div>` : ""}
-      ${contact.notes ? `<div><span>catatan</span><strong>${esc(contact.notes)}</strong></div>` : ""}` : `<div><span>status</span><strong>belum jadi kontak</strong></div>`}
+  const name = chatDisplayName(chat);
+  const initial = (name || "?").trim().slice(0, 1).toUpperCase() || "?";
+  const phoneText = contact && contact.phone ? "+" + contact.phone : maskPhone(chat.jid);
+  const memories = contact ? S.memories.filter((item) => item.contactId === contact.id) : [];
+  const proposals = contact ? S.proposals.filter((item) => item.contactId === contact.id) : [];
+  const connected = contact ? Boolean(contact.pnJid || contact.lidJid) : true;
+  const modeValue = contact ? (contact.mode === "block" ? "off" : contact.mode === "draft" ? "auto" : contact.mode) : "";
+  const paused = isContactPaused(contact);
+  const allowedByScope = isChatAllowedByScope(chat, contact);
+  drawer.innerHTML = `
+    <div class="info-drawer-head">
+      <button type="button" class="ghost icon-btn" data-info-close aria-label="Tutup">&#10005;</button>
+      <h3>info kontak</h3>
     </div>
-    <button type="button" class="primary" data-conv-persona>${contact ? "edit persona" : "jadikan kontak"}</button>`;
-  panel.classList.remove("hidden");
+    <div class="info-drawer-body">
+      <div class="info-card info-hero">
+        <div class="info-avatar" ${avatarStyle(name)}>${esc(initial)}</div>
+        <div class="info-hero-name">${esc(name)}</div>
+        <div class="info-hero-phone">${esc(phoneText)}</div>
+        <div class="info-pills">
+          ${contact ? `<span class="chip accent">${esc(LEVEL_LABELS[contact.level] || contact.level)}</span>
+          <span class="chip ${modeValue === "off" ? "danger-chip" : ""}">mode ${esc(MODE_LABELS[modeValue] || modeValue)}</span>` : `<span class="chip">belum jadi kontak</span>`}
+          ${paused ? `<span class="chip warn">jeda sampai ${esc(fmtTime(contact.pauseUntil))}</span>` : ""}
+          ${!allowedByScope ? `<span class="chip warn">di luar daftar balas</span>` : ""}
+          ${chat.pinned ? `<span class="chip">disematkan</span>` : ""}
+          ${chat.archived ? `<span class="chip">diarsipkan</span>` : ""}
+        </div>
+      </div>
+      ${paused ? `
+      <div class="info-card info-notice">
+        <div class="info-section-title">bot lagi jeda</div>
+        <p>bot minggir sampai ${esc(fmtTime(contact.pauseUntil))} karena lu habis balas manual</p>
+        <button type="button" class="primary" data-info-unpause="${esc(contact.id)}">lanjutkan sekarang</button>
+      </div>` : ""}
+      ${!allowedByScope ? `
+      <div class="info-card info-notice">
+        <div class="info-section-title">di luar daftar balas</div>
+        <p>mode hanya terpilih lagi aktif, orang ini belum masuk daftar yang boleh dibalas bot</p>
+        <button type="button" class="primary" data-info-allow-chat>masukkan ke daftar</button>
+      </div>` : ""}
+      ${contact ? `
+      <div class="info-card">
+        <div class="info-section-title">mode balas</div>
+        <div class="info-mode-pills">
+          ${["auto", "off"].map((mode) => `<button type="button" class="${modeValue === mode ? "active" : ""}" data-info-mode="${mode}">${esc(MODE_LABELS[mode])}</button>`).join("")}
+        </div>
+      </div>` : ""}
+      <div class="info-card">
+        <div class="info-section-title">tentang kontak</div>
+        <div class="info-kv-list">
+          <div class="info-kv">
+            <span class="info-kv-label">level</span>
+            <span class="info-kv-value ${contact ? "" : "muted"}">${esc(contact ? (LEVEL_LABELS[contact.level] || contact.level) : "belum diatur")}</span>
+          </div>
+          <div class="info-kv">
+            <span class="info-kv-label">inside joke</span>
+            <span class="info-kv-value ${contact && contact.insideJokes ? "" : "muted"}">${esc(contact && contact.insideJokes ? contact.insideJokes : "belum diisi")}</span>
+          </div>
+          <div class="info-kv">
+            <span class="info-kv-label">catatan</span>
+            <span class="info-kv-value ${contact && contact.notes ? "" : "muted"}">${esc(contact && contact.notes ? contact.notes : "belum ada catatan")}</span>
+          </div>
+          ${contact ? `
+          <div class="info-kv">
+            <span class="info-kv-label">koneksi kontak</span>
+            <span class="info-kv-value ${connected ? "" : "muted"}">${connected ? "tersambung" : "belum nyambung, tunggu dia chat duluan"}</span>
+          </div>` : ""}
+        </div>
+      </div>
+      <div class="info-card">
+        <div class="info-section-title">ringkasan obrolan</div>
+        <div class="info-stats">
+          <div class="info-stat-box"><span>pesan tersimpan</span><strong>${esc(ui.messages.length)}</strong></div>
+          <div class="info-stat-box"><span>chat terakhir</span><strong>${esc(chat.lastAt ? fmtChatTime(chat.lastAt) : "belum ada")}</strong></div>
+        </div>
+      </div>
+      ${contact ? `
+      <div class="info-card">
+        <div class="info-section-title">yang bot ingat (${memories.length})</div>
+        ${memories.length ? `<div class="info-memory-list">${memories.map((memory) => `<div class="info-memory-item">${esc(memory.text)}</div>`).join("")}</div>` : `<p class="muted">belum ada ingatan tersimpan</p>`}
+        ${proposals.length ? `<p class="muted" style="margin-top:8px">${proposals.length} usulan ingatan menunggu persetujuan di menu edit persona</p>` : ""}
+      </div>` : ""}
+      <div class="info-card info-actions">
+        <button type="button" class="primary" data-info-persona style="margin-bottom:6px">${contact ? "edit persona" : "jadikan kontak"}</button>
+        ${contact ? `<button type="button" class="info-action-btn" data-info-test="${esc(contact.id)}"><span class="menu-icon">${CONV_ICONS.info}</span>tes persona</button>` : ""}
+        <button type="button" class="info-action-btn" data-info-chat-action="${chat.pinned ? "unpin" : "pin"}"><span class="menu-icon">${MENU_ICONS.pin}</span>${chat.pinned ? "lepas sematan" : "sematkan chat"}</button>
+        <button type="button" class="info-action-btn" data-info-chat-action="${chat.archived ? "unarchive" : "archive"}"><span class="menu-icon">${MENU_ICONS.archive}</span>${chat.archived ? "buka arsip" : "arsipkan chat"}</button>
+        <button type="button" class="info-action-btn" data-info-chat-action="clear"><span class="menu-icon">${MENU_ICONS.clear}</span>bersihkan obrolan</button>
+        <button type="button" class="info-action-btn danger" data-info-chat-action="delete"><span class="menu-icon">${MENU_ICONS.trash}</span>hapus obrolan</button>
+      </div>
+    </div>`;
+  return true;
+}
+
+function openInfoKontak() {
+  closeConvPanel();
+  closeChatMenu();
+  if (!renderInfoKontak()) return;
+  const drawer = el("contactInfoDrawer");
+  const backdrop = el("infoDrawerBackdrop");
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+  if (backdrop) {
+    backdrop.classList.add("open");
+    backdrop.setAttribute("aria-hidden", "false");
+  }
 }
 
 function openTemaObrolan() {
@@ -1825,6 +2731,132 @@ el("convPanel").addEventListener("click", (event) => {
     localStorage.setItem("chatThemes", JSON.stringify(themes));
     applyChatTheme();
     openTemaObrolan();
+  }
+});
+
+el("infoDrawerBackdrop").addEventListener("click", closeInfoDrawer);
+
+const convTitleEl = document.querySelector(".conv-title");
+if (convTitleEl) {
+  convTitleEl.addEventListener("click", () => {
+    if (!ui.activeJid) return;
+    const drawer = el("contactInfoDrawer");
+    if (drawer && drawer.classList.contains("open")) closeInfoDrawer();
+    else openInfoKontak();
+  });
+}
+
+if (el("accountModal")) {
+  el("accountModal").addEventListener("click", (event) => {
+    if (event.target.id === "accountModal") closeAccountModal();
+  });
+}
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    closeInfoDrawer();
+    closeChatMenu();
+    closeAccountModal();
+    closeQuotaPopover();
+  }
+});
+
+el("contactInfoDrawer").addEventListener("click", async (event) => {
+  if (event.target.closest("[data-info-close]")) {
+    closeInfoDrawer();
+    return;
+  }
+  if (event.target.closest("[data-info-persona]")) {
+    closeInfoDrawer();
+    openPersonaForActiveChat();
+    return;
+  }
+  const unpauseButton = event.target.closest("[data-info-unpause]");
+  if (unpauseButton) {
+    await runAction(async () => {
+      const data = await api("POST", "/api/contacts/" + encodeURIComponent(unpauseButton.dataset.infoUnpause) + "/unpause", {});
+      if (data && data.state) applyState(data.state, []);
+      renderInfoKontak();
+      toast("jeda dicabut, bot aktif lagi");
+    });
+    return;
+  }
+  if (event.target.closest("[data-info-allow-chat]") && ui.activeJid) {
+    const chat = S.chats.find((item) => item.jid === ui.activeJid);
+    const contact = contactForChat(chat);
+    const current = settings();
+    await runAction(async () => {
+      if (contact) {
+        const nextIds = [...new Set([...current.replyAllowedContactIds, contact.id])];
+        await saveSettings({ ...current, replyAllowedContactIds: nextIds }, ["kontrolTop"], "dimasukkan ke daftar balas");
+        await ensureContactAutoMode(contact);
+      } else if (chat) {
+        const rawPhone = (chat.jid && chat.jid.endsWith("@s.whatsapp.net") ? chat.jid.split("@")[0] : (chat.altJid && chat.altJid.endsWith("@s.whatsapp.net") ? chat.altJid.split("@")[0] : ""));
+        const phone = normalizePhoneJs(rawPhone);
+        if (!phone) {
+          toast("simpan sebagai kontak dulu biar bisa dimasukkan");
+          return;
+        }
+        const nextPhones = [...new Set([...current.replyAllowedPhones, phone])];
+        await saveSettings({ ...current, replyAllowedPhones: nextPhones }, ["kontrolTop"], "nomor dimasukkan ke daftar balas");
+      }
+      renderInfoKontak();
+    });
+    return;
+  }
+  const testButton = event.target.closest("[data-info-test]");
+  if (testButton) {
+    closeInfoDrawer();
+    void runAction(() => actions["contact-test"]({ dataset: { id: testButton.dataset.infoTest } }));
+    return;
+  }
+  const modeButton = event.target.closest("[data-info-mode]");
+  if (modeButton && ui.activeJid) {
+    const chat = S.chats.find((item) => item.jid === ui.activeJid);
+    const contact = contactForChat(chat);
+    if (!contact) return;
+    const nextMode = modeButton.dataset.infoMode;
+    await runAction(async () => {
+      const data = await api("PUT", "/api/contacts/" + contact.id, {
+        name: contact.name,
+        phone: contact.phone || "",
+        level: contact.level,
+        insideJokes: contact.insideJokes || "",
+        notes: contact.notes || "",
+        mode: nextMode
+      });
+      applyState(data);
+      await syncAllowedListWithMode(contact.id, nextMode);
+      renderInfoKontak();
+      toast("mode balas " + contact.name + " jadi " + MODE_LABELS[nextMode]);
+    });
+    return;
+  }
+  const actionButton = event.target.closest("[data-info-chat-action]");
+  if (actionButton && ui.activeJid) {
+    const jid = ui.activeJid;
+    const serverAction = actionButton.dataset.infoChatAction;
+    if (serverAction === "clear" && !confirm("bersihkan semua pesan obrolan ini dari dashboard? chatnya tetap ada, WhatsApp asli ga ikut bersih")) return;
+    if (serverAction === "delete" && !confirm("hapus obrolan ini dari dashboard? kontak dan personanya tetap ada, chat WhatsApp asli ga ikut kehapus")) return;
+    await runAction(async () => {
+      const data = await api("POST", "/api/chats/action", { jid, action: serverAction });
+      if ((serverAction === "delete" || serverAction === "archive") && ui.activeJid === jid) {
+        closeInfoDrawer();
+        ui.activeJid = null;
+        ui.messages = [];
+        document.body.classList.remove("chat-open");
+      }
+      if (serverAction === "clear" && ui.activeJid === jid) ui.messages = [];
+      if (data && data.state) applyState(data.state);
+      renderChats();
+      renderConversationHead();
+      if (ui.activeJid === jid && el("contactInfoDrawer").classList.contains("open")) renderInfoKontak();
+      toast(serverAction === "archive" ? "chat diarsipkan"
+        : serverAction === "unarchive" ? "arsip dibuka"
+        : serverAction === "pin" ? "chat disematkan"
+        : serverAction === "unpin" ? "sematan dilepas"
+        : serverAction === "clear" ? "obrolan dibersihkan" : "obrolan dihapus dari dashboard");
+    });
   }
 });
 
@@ -1887,11 +2919,39 @@ el("messageList").addEventListener("click", (event) => {
 });
 el("selectCancel").addEventListener("click", () => setSelectMode(false));
 el("selectCopy").addEventListener("click", async () => {
-  const texts = ui.messages.filter((message) => ui.selectedMessages.has(message.id)).map((message) => message.text);
-  if (!texts.length) return toast("belum ada pesan dipilih");
-  await navigator.clipboard.writeText(texts.join("\n"));
-  toast(texts.length + " pesan disalin");
+  const chat = S.chats.find((item) => item.jid === ui.activeJid);
+  const fallbackSender = chat ? chatDisplayName(chat) : "kontak";
+  const lines = ui.messages.filter((message) => ui.selectedMessages.has(message.id)).map((message) => {
+    const isAdminMsg = message.fromMe && (message.senderName === "admin" || message.category === "admin");
+    const sender = message.fromMe ? (isAdminMsg ? "admin" : (message.senderName || "bot Ruby")) : (message.senderName || fallbackSender);
+    const stamp = fmtDateTime(message.createdAt);
+    return `[${stamp}] ${sender}: ${message.text}`;
+  });
+  if (!lines.length) return toast("belum ada pesan dipilih");
+  await navigator.clipboard.writeText(lines.join("\n"));
+  toast(lines.length + " pesan disalin");
 });
+
+if (el("chatComposer")) {
+  el("chatComposer").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const input = el("chatComposerInput");
+    const text = input ? input.value.trim() : "";
+    if (!ui.activeJid || !text) return;
+    void runAction(async () => {
+      const sendBtn = el("chatComposerSend");
+      if (sendBtn) sendBtn.disabled = true;
+      try {
+        const data = await api("POST", "/api/chats/send", { jid: ui.activeJid, text });
+        if (input) input.value = "";
+        if (data && data.state) applyState(data.state);
+        await loadMessages(ui.activeJid);
+      } finally {
+        if (sendBtn) sendBtn.disabled = false;
+      }
+    });
+  });
+}
 el("selectDelete").addEventListener("click", async () => {
   const ids = [...ui.selectedMessages];
   if (!ids.length) return toast("belum ada pesan dipilih");
@@ -1927,7 +2987,12 @@ el("pinForm").addEventListener("submit", (event) => {
 });
 
 function connectEvents() {
-  const events = new EventSource("/api/events");
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  const events = new EventSource("/api/events?account=" + encodeURIComponent(ui.accountId || "utama"));
+  eventSource = events;
   const refresh = () => scheduleLoadState();
   events.addEventListener("state", (event) => {
     try {
@@ -1936,14 +3001,46 @@ function connectEvents() {
       refresh();
     }
   });
+  events.addEventListener("accounts", (event) => {
+    try {
+      const accounts = JSON.parse(event.data);
+      if (Array.isArray(accounts)) {
+        S.accounts = accounts;
+        renderAccounts();
+      }
+    } catch {}
+  });
   events.addEventListener("connection", (event) => {
     try {
       const data = JSON.parse(event.data);
-      S.connection = data.connection || data;
-      renderConnection();
+      const conn = data.connection || data;
+      const targetAccount = data.accountId || ui.accountId;
+      if (targetAccount === ui.accountId) {
+        S.connection = { state: conn.state, qrDataUrl: conn.qrDataUrl ?? null };
+        renderConnection();
+      }
+      if (Array.isArray(S.accounts)) {
+        const found = S.accounts.find((item) => item.id === targetAccount);
+        if (found) {
+          found.connectionState = conn.state;
+          renderAccounts();
+        }
+      }
     } catch (error) {
       refresh();
     }
+  });
+  events.addEventListener("message_deleted", (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      if (data && data.waId && data.chatJid === ui.activeJid) {
+        const found = ui.messages.find((item) => item.waId === data.waId);
+        if (found) {
+          found.deletedBySender = true;
+          renderMessages(true);
+        }
+      }
+    } catch {}
   });
   events.addEventListener("chats", (event) => {
     try {
@@ -1999,6 +3096,7 @@ function connectEvents() {
   };
 }
 
+applyRailState();
 renderAll([]);
 void loadState([]);
 connectEvents();

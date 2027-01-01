@@ -1,7 +1,7 @@
-import { classifyMessage, holdDraftText } from "./decision.js";
+import { currentAccountId, getAccount, runWithAccount } from "./accounts.js";
+import { classifyMessage } from "./decision.js";
 import {
   addLog,
-  createDraft,
   ensureContactForChat,
   getRubyStatus,
   getSettings,
@@ -26,30 +26,39 @@ export type Sender = {
   presence: (jid: string, type: "composing" | "paused" | "available") => Promise<void>;
 };
 
-let sender: Sender | null = null;
-export const testSent: Array<{ jid: string; text: string; at: number }> = [];
+const senders = new Map<string, Sender>();
+export const testSent: Array<{ accountId: string; jid: string; text: string; at: number }> = [];
 
-export function setSender(next: Sender | null): void {
-  sender = next;
+export function setSender(accountId: string, next: Sender | null): void {
+  if (next) senders.set(accountId, next);
+  else senders.delete(accountId);
 }
 
-export function useMockSender(): void {
-  sender = {
+function activeSender(): Sender | null {
+  return senders.get(currentAccountId()) ?? null;
+}
+
+export function useMockSender(accountId = "utama"): void {
+  senders.set(accountId, {
     sendText: async (jid, text) => {
-      testSent.push({ jid, text, at: Date.now() });
+      testSent.push({ accountId, jid, text, at: Date.now() });
       return `mock-${Date.now()}-${Math.random()}`;
     },
     readMessages: async () => {},
     presence: async () => {}
-  };
+  });
 }
 
+type MediaAttachment = { path: string; mimeType: string };
+
 type PendingBatch = {
+  accountId: string;
   jid: string;
   altJid: string | null;
   name: string;
   texts: string[];
   waIds: string[];
+  media: MediaAttachment[];
   timer: NodeJS.Timeout;
 };
 
@@ -79,8 +88,10 @@ export function splitBubbles(text: string, enabled: boolean): string[] {
 }
 
 export async function sendReply(jid: string, text: string, contactName: string): Promise<void> {
+  const sender = activeSender();
   if (!sender) throw new Error("koneksi WhatsApp belum siap buat mengirim");
   const settings = getSettings();
+  const owner = getAccount(currentAccountId())?.ownerName || "Ruby";
   for (const bubble of splitBubbles(text, settings.splitBubbles)) {
     const waId = await sender.sendText(jid, bubble);
     saveMessage({
@@ -89,7 +100,7 @@ export async function sendReply(jid: string, text: string, contactName: string):
       altJid: null,
       chatName: contactName,
       fromMe: true,
-      senderName: "bot Ruby",
+      senderName: `bot ${owner}`,
       text: bubble,
       createdAt: Date.now()
     });
@@ -97,10 +108,30 @@ export async function sendReply(jid: string, text: string, contactName: string):
   }
 }
 
-function isAdmin(jid: string, altJid: string | null): boolean {
+export async function sendAdminMessage(jid: string, text: string, contactName: string): Promise<void> {
+  const sender = activeSender();
+  if (!sender) throw new Error("koneksi WhatsApp belum siap buat mengirim");
+  const clean = text.trim();
+  if (!clean) throw new Error("pesan masih kosong");
+  const waId = await sender.sendText(jid, clean);
+  saveMessage({
+    waId: waId ?? `admin-${Date.now()}-${Math.random()}`,
+    chatJid: jid,
+    altJid: null,
+    chatName: contactName,
+    fromMe: true,
+    senderName: "admin",
+    text: clean,
+    createdAt: Date.now(),
+    category: "admin"
+  });
+  noteManualReply(jid, null);
+}
+
+function isAdmin(jid: string, altJid: string | null, contactPhone?: string): boolean {
   const settings = getSettings();
   if (!settings.adminPhone) return false;
-  return phoneFromJid(jid) === settings.adminPhone || phoneFromJid(altJid) === settings.adminPhone;
+  return phoneFromJid(jid) === settings.adminPhone || phoneFromJid(altJid) === settings.adminPhone || (Boolean(contactPhone) && contactPhone === settings.adminPhone);
 }
 
 async function handleAdminCommand(jid: string, name: string, text: string): Promise<boolean> {
@@ -108,9 +139,10 @@ async function handleAdminCommand(jid: string, name: string, text: string): Prom
   if (!clean.startsWith("!")) return false;
   const [command, ...rest] = clean.slice(1).split(/\s+/);
   const arg = rest.join(" ").trim();
+  const owner = getAccount(currentAccountId())?.ownerName || "Ruby";
   if (command === "status") {
     setRubyStatus(arg, null);
-    await sendReply(jid, arg ? `status Ruby diganti jadi ${arg}` : "status Ruby dikosongkan", name);
+    await sendReply(jid, arg ? `status ${owner} diganti jadi ${arg}` : `status ${owner} dikosongkan`, name);
     return true;
   }
   if (command === "bot") {
@@ -133,15 +165,17 @@ async function handleAdminCommand(jid: string, name: string, text: string): Prom
 }
 
 async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
-  if (processing.has(batch.jid)) {
+  const key = `${batch.accountId}:${batch.jid}`;
+  if (processing.has(key)) {
     await sleep(500);
   }
-  processing.add(batch.jid);
+  processing.add(key);
   try {
     const settings = getSettings();
+    const owner = getAccount(batch.accountId)?.ownerName || "Ruby";
     const contact = ensureContactForChat(batch.jid, batch.altJid, batch.name);
     const incoming = batch.texts.join("\n");
-    const admin = isAdmin(batch.jid, batch.altJid);
+    const admin = isAdmin(batch.jid, batch.altJid, contact.phone);
 
     if (admin && await handleAdminCommand(batch.jid, contact.name, incoming)) {
       addLog("info", "perintah admin dari nomor kedua dijalankan");
@@ -160,8 +194,17 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
       addLog("info", `bot mati buat kontak ${contact.name}`);
       return;
     }
-    if (contact.pauseUntil > Date.now()) {
-      addLog("info", `bot jeda di kontak ${contact.name} karena Ruby lagi balas manual`);
+    if (!admin && settings.replyScope === "selected") {
+      const candidatePhones = [contact.phone, phoneFromJid(batch.jid), phoneFromJid(batch.altJid)].filter(Boolean);
+      const allowedByContact = settings.replyAllowedContactIds.includes(contact.id);
+      const allowedByPhone = candidatePhones.some((phone) => settings.replyAllowedPhones.includes(phone));
+      if (!allowedByContact && !allowedByPhone) {
+        addLog("info", `chat dari ${contact.name} ga dibalas, mode hanya kontak terpilih aktif`);
+        return;
+      }
+    }
+    if (settings.manualPauseMinutes > 0 && contact.pauseUntil > Date.now()) {
+      addLog("info", `bot jeda di kontak ${contact.name} karena ${owner} lagi balas manual`);
       return;
     }
 
@@ -173,20 +216,8 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
       return;
     }
 
-    if (decision.action === "hold") {
-      if (settings.holdBehavior === "draft") {
-        createDraft({
-          chatJid: batch.jid,
-          contactId: contact.id,
-          category: decision.category,
-          reason: decision.reason,
-          incomingText: incoming,
-          draftText: holdDraftText(decision.category, contact.level)
-        });
-        addLog("info", `${decision.reason}, draf dibuat buat Ruby`);
-      } else {
-        addLog("info", `${decision.reason}, bot diam sesuai pengaturan`);
-      }
+    if (decision.action === "hold" && settings.holdBehavior !== "reply") {
+      addLog("info", `${decision.reason}, bot diam sesuai pengaturan`);
       return;
     }
 
@@ -211,7 +242,6 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
       return;
     }
 
-    const draftMode = settings.globalMode === "draft" || contact.mode === "draft" || (lowQuota && settings.lowQuotaMode === "draft");
     const history = recentContext(batch.jid, settings.contextMessages).filter((message) => !batch.waIds.includes(message.waId));
     const result = await generateReply({
       contact,
@@ -219,32 +249,22 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
       insideJokes: contact.insideJokes,
       notes: contact.notes,
       status: getRubyStatus().status,
+      ownerName: owner,
       incoming,
       history,
       memories: relevantMemories(contact.id, incoming),
       category: decision.category,
-      sensitive: false
+      sensitive: false,
+      media: batch.media
     });
     recordRequest(batch.jid, admin, result.model);
     const warning = quotaWarning();
     if (warning) addLog("error", warning);
 
-    if (draftMode) {
-      createDraft({
-        chatJid: batch.jid,
-        contactId: contact.id,
-        category: decision.category,
-        reason: lowQuota && settings.lowQuotaMode === "draft" ? "mode draf karena kuota menipis" : "mode draf aktif",
-        incomingText: incoming,
-        draftText: result.text
-      });
-      addLog("info", `draf balasan dibuat pakai ${result.label}, menunggu persetujuan Ruby`);
-      return;
-    }
-
     const min = Math.max(0, settings.replyDelayMinMs);
     const max = Math.max(min, settings.replyDelayMaxMs);
     const delay = min + Math.random() * (max - min);
+    const sender = activeSender();
     if (sender && settings.readReceipts) {
       await sender.readMessages(batch.jid, batch.waIds).catch(() => {});
     }
@@ -260,35 +280,44 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
   } catch (error) {
     addLog("error", `bot gagal membalas: ${error instanceof Error ? error.message : "error tidak dikenal"}`);
   } finally {
-    processing.delete(batch.jid);
+    processing.delete(key);
   }
 }
 
-export function queueIncoming(input: { jid: string; altJid: string | null; name: string; text: string; waId: string }): void {
+export function queueIncoming(input: { jid: string; altJid: string | null; name: string; text: string; waId: string; media?: MediaAttachment }): void {
+  const accountId = currentAccountId();
+  const key = `${accountId}:${input.jid}`;
   const settings = getSettings();
-  const existing = pending.get(input.jid);
+  const existing = pending.get(key);
   if (existing) {
     clearTimeout(existing.timer);
     existing.texts.push(input.text);
     existing.waIds.push(input.waId);
+    if (input.media) existing.media.push(input.media);
     existing.timer = setTimeout(() => {
-      pending.delete(input.jid);
-      void processBatch(existing);
+      pending.delete(key);
+      runWithAccount(accountId, () => {
+        void processBatch(existing);
+      });
     }, Math.max(0, settings.mergeWindowMs));
     return;
   }
   const batch: PendingBatch = {
+    accountId,
     jid: input.jid,
     altJid: input.altJid,
     name: input.name,
     texts: [input.text],
     waIds: [input.waId],
+    media: input.media ? [input.media] : [],
     timer: setTimeout(() => {
-      pending.delete(input.jid);
-      void processBatch(batch);
+      pending.delete(key);
+      runWithAccount(accountId, () => {
+        void processBatch(batch);
+      });
     }, Math.max(0, settings.mergeWindowMs))
   };
-  pending.set(input.jid, batch);
+  pending.set(key, batch);
 }
 
 export function noteManualReply(jid: string, altJid: string | null): void {

@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { accountDir, createAccount, currentAccountId, deleteAccount, getAccount, runWithAccount, setAccountAvatar, updateAccount } from "./accounts.js";
 import { backupSummary, createBackupData, restoreBackup, runBackup, type BackupData } from "./backup.js";
-import { queueIncoming, sendReply, testSent } from "./bot.js";
+import { queueIncoming, sendAdminMessage, sendReply, testSent } from "./bot.js";
 import { config } from "./config.js";
 import { classifyMessage, holdDraftText } from "./decision.js";
 import {
@@ -55,7 +56,7 @@ import {
 } from "./db.js";
 import { addEventClient, broadcast } from "./events.js";
 import { generateReply } from "./gemini.js";
-import { getConnection, resolveContactLid } from "./whatsapp.js";
+import { connectAccount, disconnectAccount, getConnection, listAccountsWithStatus, resetAccountSession, resolveContactLid } from "./whatsapp.js";
 
 const publicDir = path.join(config.rootDir, "public");
 const mimeTypes: Record<string, string> = {
@@ -63,7 +64,19 @@ const mimeTypes: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".svg": "image/svg+xml",
-  ".png": "image/png"
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/ogg",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac"
 };
 const sessions = new Set<string>();
 const levels: Level[] = ["negative", "stranger", "kenalan", "akrab", "super"];
@@ -98,8 +111,17 @@ function authenticated(request: http.IncomingMessage): boolean {
   return sessions.has(sessionToken(request));
 }
 
+function resolveAccountId(request: http.IncomingMessage, url: URL): string {
+  const fromQuery = url.searchParams.get("account") ?? "";
+  const fromHeader = typeof request.headers["x-account-id"] === "string" ? request.headers["x-account-id"] : "";
+  const raw = fromQuery || fromHeader || "utama";
+  return getAccount(raw)?.id ?? "utama";
+}
+
 function statePayload(request?: http.IncomingMessage) {
   return {
+    accountId: currentAccountId(),
+    accounts: listAccountsWithStatus(),
     connection: getConnection(),
     botEnabled: isBotEnabled(),
     rubyStatus: getRubyStatus(),
@@ -120,6 +142,10 @@ function statePayload(request?: http.IncomingMessage) {
 
 function broadcastState(): void {
   broadcast("state", statePayload());
+}
+
+function broadcastAccounts(): void {
+  broadcast("accounts", listAccountsWithStatus(), null);
 }
 
 function asLevel(value: unknown, fallback: Level = "stranger"): Level {
@@ -149,6 +175,7 @@ async function runSimulator(body: Record<string, unknown>) {
   const insideJokes = typeof body.insideJokes === "string" ? body.insideJokes : contact?.insideJokes ?? "";
   const notes = typeof body.notes === "string" ? body.notes : contact?.notes ?? "";
   const selectedLevel = asLevel(body.level, contact?.level ?? "akrab");
+  const owner = getAccount(currentAccountId())?.ownerName || "Ruby";
   const compare = body.compare === true;
   const decision = classifyMessage(message);
   const targetLevels = compare ? levels : [selectedLevel];
@@ -172,6 +199,7 @@ async function runSimulator(body: Record<string, unknown>) {
         insideJokes,
         notes,
         status,
+        ownerName: owner,
         incoming: message,
         history: [],
         memories: contact ? relevantMemories(contact.id, message) : [],
@@ -187,333 +215,465 @@ async function runSimulator(body: Record<string, unknown>) {
 
 export function startServer(): http.Server {
   const server = http.createServer(async (request, response) => {
-    try {
-      const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
-      const method = request.method ?? "GET";
+    const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
+    const accountId = resolveAccountId(request, url);
+    await runWithAccount(accountId, async () => {
+      try {
+        const method = request.method ?? "GET";
 
-      if (method === "POST" && url.pathname === "/api/login") {
-        const body = await readJson(request);
-        const pin = typeof body.pin === "string" ? body.pin : "";
-        if (!verifyDashboardPin(pin)) {
-          sendJson(response, 401, { error: "PIN salah" });
-          return;
-        }
-        const token = crypto.randomBytes(24).toString("hex");
-        sessions.add(token);
-        response.writeHead(200, {
-          "content-type": "application/json; charset=utf-8",
-          "set-cookie": `ruby_wa_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`
-        });
-        response.end(JSON.stringify({ ok: true }));
-        return;
-      }
-
-      if (url.pathname.startsWith("/api/") && !authenticated(request)) {
-        sendJson(response, 401, { error: "PIN dashboard dibutuhkan", auth: { pinSet: true, authenticated: false } });
-        return;
-      }
-
-      if (method === "GET" && url.pathname === "/api/state") {
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-      if (method === "GET" && url.pathname === "/api/messages") {
-        const jid = url.searchParams.get("jid") ?? "";
-        sendJson(response, 200, { messages: jid ? listMessages(jid) : [] });
-        return;
-      }
-      if (method === "GET" && url.pathname === "/api/events") {
-        response.writeHead(200, {
-          "content-type": "text/event-stream",
-          "cache-control": "no-cache",
-          connection: "keep-alive"
-        });
-        response.write(`event: state\ndata: ${JSON.stringify(statePayload(request))}\n\n`);
-        addEventClient(response);
-        const heartbeat = setInterval(() => response.write(": ping\n\n"), 25000);
-        response.on("close", () => clearInterval(heartbeat));
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/logout") {
-        sessions.delete(sessionToken(request));
-        response.writeHead(200, {
-          "content-type": "application/json; charset=utf-8",
-          "set-cookie": "ruby_wa_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
-        });
-        response.end(JSON.stringify({ ok: true }));
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/pin") {
-        const body = await readJson(request);
-        const pin = typeof body.pin === "string" ? body.pin.trim() : "";
-        if (pin && pin.length < 4) throw new Error("PIN minimal 4 karakter");
-        setDashboardPin(pin);
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/bot") {
-        const body = await readJson(request);
-        setBotEnabled(body.enabled === true);
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/status") {
-        const body = await readJson(request);
-        setRubyStatus(typeof body.status === "string" ? body.status : "", typeof body.minutes === "number" && body.minutes > 0 ? body.minutes : null);
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/presets") {
-        const body = await readJson(request);
-        setPresets(Array.isArray(body.presets) ? body.presets.filter((item): item is string => typeof item === "string") : []);
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/settings") {
-        const body = await readJson(request);
-        const settings = (body.settings ?? body) as Partial<AppSettings>;
-        saveSettings(settings);
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/read") {
-        const body = await readJson(request);
-        if (typeof body.jid === "string") markChatRead(body.jid);
-        sendJson(response, 200, { ok: true });
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/messages/delete") {
-        const body = await readJson(request);
-        const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter((id) => Number.isFinite(id)) : [];
-        deleteMessages(ids);
-        broadcastState();
-        sendJson(response, 200, { ok: true, state: statePayload(request) });
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/chats/action") {
-        const body = await readJson(request);
-        if (typeof body.jid !== "string" || !body.jid || typeof body.action !== "string") throw new Error("chat tidak ditemukan");
-        chatAction(body.jid, body.action);
-        broadcastState();
-        sendJson(response, 200, { ok: true, state: statePayload(request) });
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/chats/clear") {
-        const body = await readJson(request);
-        if (typeof body.jid !== "string" || !body.jid) throw new Error("chat tidak ditemukan");
-        clearChat(body.jid);
-        broadcastState();
-        sendJson(response, 200, { ok: true, state: statePayload(request) });
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/contacts") {
-        const body = await readJson(request);
-        let contact = createContact(contactInput(body));
-        contact = await resolveContactLid(contact);
-        addLog("info", `kontak ${contact.name} ditambahkan`);
-        broadcastState();
-        sendJson(response, 200, { contact, state: statePayload(request) });
-        return;
-      }
-
-      const contactMatch = url.pathname.match(/^\/api\/contacts\/(\d+)(\/resolve)?$/);
-      if (contactMatch) {
-        const id = Number(contactMatch[1]);
-        if (method === "POST" && contactMatch[2]) {
-          const contact = getContact(id);
-          if (!contact) throw new Error("kontak tidak ditemukan");
-          const resolved = await resolveContactLid(contact);
-          broadcastState();
-          sendJson(response, 200, { contact: resolved, state: statePayload(request) });
-          return;
-        }
-        if (method === "PUT") {
+        if (method === "POST" && url.pathname === "/api/login") {
           const body = await readJson(request);
-          const contact = updateContact(id, contactInput(body));
-          broadcastState();
-          sendJson(response, 200, { contact, state: statePayload(request) });
+          const pin = typeof body.pin === "string" ? body.pin : "";
+          if (!verifyDashboardPin(pin)) {
+            sendJson(response, 401, { error: "PIN salah" });
+            return;
+          }
+          const token = crypto.randomBytes(24).toString("hex");
+          sessions.add(token);
+          response.writeHead(200, {
+            "content-type": "application/json; charset=utf-8",
+            "set-cookie": `ruby_wa_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`
+          });
+          response.end(JSON.stringify({ ok: true }));
           return;
         }
-        if (method === "DELETE") {
-          deleteContact(id);
+
+        if (url.pathname.startsWith("/api/") && !authenticated(request)) {
+          sendJson(response, 401, { error: "PIN dashboard dibutuhkan", auth: { pinSet: true, authenticated: false } });
+          return;
+        }
+
+        if (method === "GET" && url.pathname === "/api/accounts") {
+          sendJson(response, 200, { accounts: listAccountsWithStatus() });
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/accounts") {
+          const body = await readJson(request);
+          const label = typeof body.label === "string" ? body.label : "";
+          const ownerName = typeof body.ownerName === "string" ? body.ownerName : "Ruby";
+          const account = createAccount(label, ownerName);
+          broadcastAccounts();
+          sendJson(response, 200, { account, accounts: listAccountsWithStatus() });
+          return;
+        }
+        const accountResetMatch = url.pathname.match(/^\/api\/accounts\/([a-zA-Z0-9_-]+)\/reset-session$/);
+        if (accountResetMatch && method === "POST") {
+          const targetId = accountResetMatch[1];
+          await resetAccountSession(targetId);
+          broadcastAccounts();
+          sendJson(response, 200, { ok: true, accounts: listAccountsWithStatus() });
+          return;
+        }
+        const accountAvatarMatch = url.pathname.match(/^\/api\/accounts\/([a-zA-Z0-9_-]+)\/avatar$/);
+        if (accountAvatarMatch) {
+          const targetId = accountAvatarMatch[1];
+          if (!getAccount(targetId)) {
+            sendJson(response, 404, { error: "akun tidak ditemukan" });
+            return;
+          }
+          if (method === "POST") {
+            const body = await readJson(request);
+            const dataUrl = typeof body.dataUrl === "string" ? body.dataUrl : "";
+            const match = dataUrl.match(/^data:(image\/(png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=]+)$/);
+            if (!match) {
+              sendJson(response, 400, { error: "format foto tidak didukung" });
+              return;
+            }
+            const ext = match[2] === "png" ? ".png" : match[2] === "webp" ? ".webp" : match[2] === "gif" ? ".gif" : ".jpg";
+            const buffer = Buffer.from(match[3], "base64");
+            if (buffer.length === 0 || buffer.length > 3_500_000) {
+              sendJson(response, 400, { error: "ukuran foto terlalu besar" });
+              return;
+            }
+            const mediaDir = path.join(accountDir(targetId), "media");
+            fs.mkdirSync(mediaDir, { recursive: true });
+            const filename = `avatar-custom${ext}`;
+            fs.writeFileSync(path.join(mediaDir, filename), buffer);
+            const account = setAccountAvatar(targetId, "custom", `/api/media/${targetId}/${filename}?v=${Date.now()}`);
+            broadcastAccounts();
+            sendJson(response, 200, { account, accounts: listAccountsWithStatus() });
+            return;
+          }
+          if (method === "DELETE") {
+            const account = setAccountAvatar(targetId, "custom", "");
+            broadcastAccounts();
+            sendJson(response, 200, { account, accounts: listAccountsWithStatus() });
+            return;
+          }
+        }
+        const accountMatch = url.pathname.match(/^\/api\/accounts\/([a-zA-Z0-9_-]+)$/);
+        if (accountMatch) {
+          const targetId = accountMatch[1];
+          if (method === "PUT") {
+            const body = await readJson(request);
+            const account = updateAccount(targetId, {
+              label: typeof body.label === "string" ? body.label : undefined,
+              ownerName: typeof body.ownerName === "string" ? body.ownerName : undefined
+            });
+            broadcastAccounts();
+            sendJson(response, 200, { account, accounts: listAccountsWithStatus() });
+            return;
+          }
+          if (method === "DELETE") {
+            await disconnectAccount(targetId);
+            deleteAccount(targetId);
+            broadcastAccounts();
+            sendJson(response, 200, { ok: true, accounts: listAccountsWithStatus() });
+            return;
+          }
+        }
+
+        if (method === "POST" && url.pathname === "/api/connection/connect") {
+          await connectAccount(currentAccountId());
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/connection/disconnect") {
+          await disconnectAccount(currentAccountId());
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+
+        if (method === "GET" && url.pathname === "/api/state") {
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        if (method === "GET" && url.pathname === "/api/messages") {
+          const jid = url.searchParams.get("jid") ?? "";
+          sendJson(response, 200, { messages: jid ? listMessages(jid) : [] });
+          return;
+        }
+        if (method === "GET" && url.pathname === "/api/events") {
+          response.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache",
+            connection: "keep-alive"
+          });
+          response.write(`event: state\ndata: ${JSON.stringify(statePayload(request))}\n\n`);
+          addEventClient(response, currentAccountId());
+          const heartbeat = setInterval(() => response.write(": ping\n\n"), 25000);
+          response.on("close", () => clearInterval(heartbeat));
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/logout") {
+          sessions.delete(sessionToken(request));
+          response.writeHead(200, {
+            "content-type": "application/json; charset=utf-8",
+            "set-cookie": "ruby_wa_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+          });
+          response.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/pin") {
+          const body = await readJson(request);
+          const pin = typeof body.pin === "string" ? body.pin.trim() : "";
+          if (pin && pin.length < 4) throw new Error("PIN minimal 4 karakter");
+          setDashboardPin(pin);
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/bot") {
+          const body = await readJson(request);
+          setBotEnabled(body.enabled === true);
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/status") {
+          const body = await readJson(request);
+          setRubyStatus(typeof body.status === "string" ? body.status : "", typeof body.minutes === "number" && body.minutes > 0 ? body.minutes : null);
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/presets") {
+          const body = await readJson(request);
+          setPresets(Array.isArray(body.presets) ? body.presets.filter((item): item is string => typeof item === "string") : []);
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/settings") {
+          const body = await readJson(request);
+          const settings = (body.settings ?? body) as Partial<AppSettings>;
+          saveSettings(settings);
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/read") {
+          const body = await readJson(request);
+          if (typeof body.jid === "string") markChatRead(body.jid);
+          sendJson(response, 200, { ok: true });
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/messages/delete") {
+          const body = await readJson(request);
+          const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter((id) => Number.isFinite(id)) : [];
+          deleteMessages(ids);
           broadcastState();
           sendJson(response, 200, { ok: true, state: statePayload(request) });
           return;
         }
-      }
-
-      const draftMatch = url.pathname.match(/^\/api\/drafts\/(\d+)\/(approve|reject)$/);
-      if (method === "POST" && draftMatch) {
-        const id = Number(draftMatch[1]);
-        const draft = getDraft(id);
-        if (!draft) throw new Error("draf tidak ditemukan");
-        const body = await readJson(request);
-        if (draftMatch[2] === "reject") {
-          setDraftStatus(id, "rejected");
-          addLog("info", "draf ditolak Ruby");
-        } else {
-          const text = typeof body.text === "string" && body.text.trim() ? body.text.trim() : draft.draftText;
-          const contact = draft.contactId ? getContact(draft.contactId) : null;
-          await sendReply(draft.chatJid, text, contact?.name ?? "");
-          setDraftStatus(id, "sent", text);
-          addLog("info", "draf disetujui dan terkirim");
-        }
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-
-      if (method === "POST" && url.pathname === "/api/memories") {
-        const body = await readJson(request);
-        const contactId = Number(body.contactId);
-        if (!getContact(contactId)) throw new Error("kontak tidak ditemukan");
-        addMemory(contactId, String(body.text ?? ""), String(body.kind ?? "sepele"), "dashboard", typeof body.expiresDays === "number" ? body.expiresDays : 365);
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-      const memoryMatch = url.pathname.match(/^\/api\/memories\/(\d+)$/);
-      if (memoryMatch && method === "PUT") {
-        const body = await readJson(request);
-        updateMemory(Number(memoryMatch[1]), String(body.text ?? ""));
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-      if (memoryMatch && method === "DELETE") {
-        deleteMemory(Number(memoryMatch[1]));
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-      const proposalMatch = url.pathname.match(/^\/api\/proposals\/(\d+)\/(approve|reject)$/);
-      if (method === "POST" && proposalMatch) {
-        if (proposalMatch[2] === "approve") approveProposal(Number(proposalMatch[1]));
-        else rejectProposal(Number(proposalMatch[1]));
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-
-      if (method === "POST" && url.pathname === "/api/simulator") {
-        const body = await readJson(request);
-        sendJson(response, 200, await runSimulator(body));
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/simulator/examples") {
-        const body = await readJson(request);
-        const example = addSimulatorExample({
-          name: String(body.name ?? "contoh tes"),
-          contactId: typeof body.contactId === "number" ? body.contactId : null,
-          level: asLevel(body.level, "akrab"),
-          insideJokes: String(body.insideJokes ?? ""),
-          status: String(body.status ?? ""),
-          message: String(body.message ?? "")
-        });
-        broadcastState();
-        sendJson(response, 200, { example, state: statePayload(request) });
-        return;
-      }
-      const exampleMatch = url.pathname.match(/^\/api\/simulator\/examples\/(\d+)$/);
-      if (method === "DELETE" && exampleMatch) {
-        deleteSimulatorExample(Number(exampleMatch[1]));
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-
-      if (method === "GET" && url.pathname === "/api/backup/download") {
-        const data = JSON.stringify(createBackupData(), null, 2);
-        response.writeHead(200, {
-          "content-type": "application/json; charset=utf-8",
-          "content-disposition": "attachment; filename=ruby-whatsapp-bot-backup.json"
-        });
-        response.end(data);
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/backup/run") {
-        runBackup("manual");
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/backup/restore") {
-        const body = await readJson(request);
-        restoreBackup((body.backup ?? body) as BackupData);
-        broadcastState();
-        sendJson(response, 200, statePayload(request));
-        return;
-      }
-
-      if (method === "GET" && url.pathname === "/api/test-sent") {
-        if (!config.allowTestMessages) {
-          sendJson(response, 404, { error: "tidak ditemukan" });
+        if (method === "POST" && url.pathname === "/api/chats/action") {
+          const body = await readJson(request);
+          if (typeof body.jid !== "string" || !body.jid || typeof body.action !== "string") throw new Error("chat tidak ditemukan");
+          chatAction(body.jid, body.action);
+          broadcastState();
+          sendJson(response, 200, { ok: true, state: statePayload(request) });
           return;
         }
-        sendJson(response, 200, { sent: testSent });
-        return;
-      }
-      if (method === "POST" && url.pathname === "/api/test-message") {
-        if (!config.allowTestMessages) {
-          sendJson(response, 404, { error: "tidak ditemukan" });
+        if (method === "POST" && url.pathname === "/api/chats/clear") {
+          const body = await readJson(request);
+          if (typeof body.jid !== "string" || !body.jid) throw new Error("chat tidak ditemukan");
+          clearChat(body.jid);
+          broadcastState();
+          sendJson(response, 200, { ok: true, state: statePayload(request) });
           return;
         }
-        const body = await readJson(request);
-        if (body.group === true) {
-          addLog("info", "pesan grup diabaikan");
-          sendJson(response, 200, { ok: true, ignored: true });
+        if (method === "POST" && url.pathname === "/api/chats/send") {
+          const body = await readJson(request);
+          const jid = typeof body.jid === "string" ? body.jid : "";
+          const text = typeof body.text === "string" ? body.text.trim() : "";
+          if (!jid || !text) throw new Error("chat atau pesan tidak valid");
+          const chat = listChats().find((item) => item.jid === jid);
+          await sendAdminMessage(jid, text, chat?.name ?? "");
+          broadcastState();
+          sendJson(response, 200, { ok: true, state: statePayload(request) });
           return;
         }
-        const name = typeof body.name === "string" && body.name ? body.name : "Nomor kedua";
-        const text = typeof body.text === "string" && body.text ? body.text : "halo, tes";
-        const phone = normalizePhone(typeof body.phone === "string" ? body.phone : "6280000000000");
-        const jid = typeof body.jid === "string" && body.jid ? body.jid : `${phone}@s.whatsapp.net`;
-        const altJid = typeof body.altJid === "string" && body.altJid ? body.altJid : null;
-        const waId = typeof body.waId === "string" && body.waId ? body.waId : `test-${Date.now()}-${Math.random()}`;
-        const saved = saveMessage({
-          waId,
-          chatJid: jid,
-          altJid,
-          chatName: name,
-          fromMe: false,
-          senderName: name,
-          text,
-          createdAt: Date.now()
-        });
-        if (saved) queueIncoming({ jid, altJid, name, text, waId });
-        sendJson(response, 200, { ok: true, duplicate: !saved });
-        return;
-      }
+        const mediaMatch = method === "GET" ? url.pathname.match(/^\/api\/media\/(?:([a-zA-Z0-9_-]+)\/)?([a-zA-Z0-9._-]+)$/) : null;
+        if (mediaMatch) {
+          const targetAccount = mediaMatch[1] ? (getAccount(mediaMatch[1])?.id ?? "utama") : currentAccountId();
+          const mediaDir = path.join(accountDir(targetAccount), "media");
+          const filePath = path.join(mediaDir, path.basename(mediaMatch[2]));
+          if (filePath.startsWith(mediaDir) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+            response.writeHead(200, {
+              "content-type": mimeTypes[path.extname(filePath).toLowerCase()] ?? "application/octet-stream",
+              "cache-control": "private, max-age=86400"
+            });
+            fs.createReadStream(filePath).pipe(response);
+            return;
+          }
+          sendJson(response, 404, { error: "gambar tidak ditemukan" });
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/contacts") {
+          const body = await readJson(request);
+          let contact = createContact(contactInput(body));
+          contact = await resolveContactLid(contact);
+          addLog("info", `kontak ${contact.name} ditambahkan`);
+          broadcastState();
+          sendJson(response, 200, { contact, state: statePayload(request) });
+          return;
+        }
 
-      if (method === "GET") {
-        const requested = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
-        const filePath = path.normalize(path.join(publicDir, requested));
-        if (filePath.startsWith(publicDir) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-          response.writeHead(200, {
-            "content-type": mimeTypes[path.extname(filePath)] ?? "application/octet-stream",
-            "cache-control": "no-cache"
+        const contactMatch = url.pathname.match(/^\/api\/contacts\/(\d+)(\/resolve|\/unpause)?$/);
+        if (contactMatch) {
+          const id = Number(contactMatch[1]);
+          if (method === "POST" && contactMatch[2] === "/resolve") {
+            const contact = getContact(id);
+            if (!contact) throw new Error("kontak tidak ditemukan");
+            const resolved = await resolveContactLid(contact);
+            broadcastState();
+            sendJson(response, 200, { contact: resolved, state: statePayload(request) });
+            return;
+          }
+          if (method === "POST" && contactMatch[2] === "/unpause") {
+            const contact = getContact(id);
+            if (!contact) throw new Error("kontak tidak ditemukan");
+            const updated = updateContact(id, { pauseUntil: 0 });
+            addLog("info", `jeda balas manual di kontak ${contact.name} dicabut`);
+            broadcastState();
+            sendJson(response, 200, { contact: updated, state: statePayload(request) });
+            return;
+          }
+          if (method === "PUT") {
+            const body = await readJson(request);
+            const contact = updateContact(id, contactInput(body));
+            broadcastState();
+            sendJson(response, 200, { contact, state: statePayload(request) });
+            return;
+          }
+          if (method === "DELETE") {
+            deleteContact(id);
+            broadcastState();
+            sendJson(response, 200, { ok: true, state: statePayload(request) });
+            return;
+          }
+        }
+
+        const draftMatch = url.pathname.match(/^\/api\/drafts\/(\d+)\/(approve|reject)$/);
+        if (method === "POST" && draftMatch) {
+          const id = Number(draftMatch[1]);
+          const draft = getDraft(id);
+          if (!draft) throw new Error("draf tidak ditemukan");
+          const body = await readJson(request);
+          if (draftMatch[2] === "reject") {
+            setDraftStatus(id, "rejected");
+            addLog("info", "draf ditolak");
+          } else {
+            const text = typeof body.text === "string" && body.text.trim() ? body.text.trim() : draft.draftText;
+            const contact = draft.contactId ? getContact(draft.contactId) : null;
+            await sendReply(draft.chatJid, text, contact?.name ?? "");
+            setDraftStatus(id, "sent", text);
+            addLog("info", "draf disetujui dan terkirim");
+          }
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+
+        if (method === "POST" && url.pathname === "/api/memories") {
+          const body = await readJson(request);
+          const contactId = Number(body.contactId);
+          if (!getContact(contactId)) throw new Error("kontak tidak ditemukan");
+          addMemory(contactId, String(body.text ?? ""), String(body.kind ?? "sepele"), "dashboard", typeof body.expiresDays === "number" ? body.expiresDays : 365);
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        const memoryMatch = url.pathname.match(/^\/api\/memories\/(\d+)$/);
+        if (memoryMatch && method === "PUT") {
+          const body = await readJson(request);
+          updateMemory(Number(memoryMatch[1]), String(body.text ?? ""));
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        if (memoryMatch && method === "DELETE") {
+          deleteMemory(Number(memoryMatch[1]));
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        const proposalMatch = url.pathname.match(/^\/api\/proposals\/(\d+)\/(approve|reject)$/);
+        if (method === "POST" && proposalMatch) {
+          if (proposalMatch[2] === "approve") approveProposal(Number(proposalMatch[1]));
+          else rejectProposal(Number(proposalMatch[1]));
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+
+        if (method === "POST" && url.pathname === "/api/simulator") {
+          const body = await readJson(request);
+          sendJson(response, 200, await runSimulator(body));
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/simulator/examples") {
+          const body = await readJson(request);
+          const example = addSimulatorExample({
+            name: String(body.name ?? "contoh tes"),
+            contactId: typeof body.contactId === "number" ? body.contactId : null,
+            level: asLevel(body.level, "akrab"),
+            insideJokes: String(body.insideJokes ?? ""),
+            status: String(body.status ?? ""),
+            message: String(body.message ?? "")
           });
-          fs.createReadStream(filePath).pipe(response);
+          broadcastState();
+          sendJson(response, 200, { example, state: statePayload(request) });
           return;
         }
-      }
+        const exampleMatch = url.pathname.match(/^\/api\/simulator\/examples\/(\d+)$/);
+        if (method === "DELETE" && exampleMatch) {
+          deleteSimulatorExample(Number(exampleMatch[1]));
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
 
-      sendJson(response, 404, { error: "tidak ditemukan" });
-    } catch (error) {
-      sendJson(response, 500, { error: error instanceof Error ? error.message : "error tidak dikenal" });
-    }
+        if (method === "GET" && url.pathname === "/api/backup/download") {
+          const data = JSON.stringify(createBackupData(), null, 2);
+          response.writeHead(200, {
+            "content-type": "application/json; charset=utf-8",
+            "content-disposition": `attachment; filename=ruby-whatsapp-bot-${currentAccountId()}-backup.json`
+          });
+          response.end(data);
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/backup/run") {
+          runBackup("manual");
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/backup/restore") {
+          const body = await readJson(request);
+          restoreBackup((body.backup ?? body) as BackupData);
+          broadcastState();
+          sendJson(response, 200, statePayload(request));
+          return;
+        }
+
+        if (method === "GET" && url.pathname === "/api/test-sent") {
+          if (!config.allowTestMessages) {
+            sendJson(response, 404, { error: "tidak ditemukan" });
+            return;
+          }
+          sendJson(response, 200, { sent: testSent });
+          return;
+        }
+        if (method === "POST" && url.pathname === "/api/test-message") {
+          if (!config.allowTestMessages) {
+            sendJson(response, 404, { error: "tidak ditemukan" });
+            return;
+          }
+          const body = await readJson(request);
+          if (body.group === true) {
+            addLog("info", "pesan grup diabaikan");
+            sendJson(response, 200, { ok: true, ignored: true });
+            return;
+          }
+          const name = typeof body.name === "string" && body.name ? body.name : "Nomor kedua";
+          const text = typeof body.text === "string" && body.text ? body.text : "halo, tes";
+          const phone = normalizePhone(typeof body.phone === "string" ? body.phone : "6280000000000");
+          const jid = typeof body.jid === "string" && body.jid ? body.jid : `${phone}@s.whatsapp.net`;
+          const altJid = typeof body.altJid === "string" && body.altJid ? body.altJid : null;
+          const waId = typeof body.waId === "string" && body.waId ? body.waId : `test-${Date.now()}-${Math.random()}`;
+          const saved = saveMessage({
+            waId,
+            chatJid: jid,
+            altJid,
+            chatName: name,
+            fromMe: false,
+            senderName: name,
+            text,
+            createdAt: Date.now()
+          });
+          if (saved) queueIncoming({ jid, altJid, name, text, waId });
+          sendJson(response, 200, { ok: true, duplicate: !saved });
+          return;
+        }
+
+        if (method === "GET") {
+          const requested = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
+          const filePath = path.normalize(path.join(publicDir, requested));
+          if (filePath.startsWith(publicDir) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+            response.writeHead(200, {
+              "content-type": mimeTypes[path.extname(filePath)] ?? "application/octet-stream",
+              "cache-control": "no-cache"
+            });
+            fs.createReadStream(filePath).pipe(response);
+            return;
+          }
+        }
+
+        sendJson(response, 404, { error: "tidak ditemukan" });
+      } catch (error) {
+        sendJson(response, 500, { error: error instanceof Error ? error.message : "error tidak dikenal" });
+      }
+    });
   });
 
   server.listen(config.port, config.host, () => {
-    addLog("info", `dashboard jalan di http://${config.host}:${config.port}`);
-    if (config.host !== "127.0.0.1" && config.host !== "localhost" && !dashboardPinSet()) {
-      addLog("error", "dashboard dibuka di jaringan tanpa PIN, segera pasang PIN dashboard");
-    }
+    runWithAccount("utama", () => {
+      addLog("info", `dashboard jalan di http://${config.host}:${config.port}`);
+      if (config.host !== "127.0.0.1" && config.host !== "localhost" && !dashboardPinSet()) {
+        addLog("error", "dashboard dibuka di jaringan tanpa PIN, segera pasang PIN dashboard");
+      }
+    });
     console.log(`dashboard: http://${config.host}:${config.port}`);
   });
   return server;

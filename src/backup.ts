@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { config } from "./config.js";
+import { accountDir, currentAccountId, listAccounts, runWithAccount } from "./accounts.js";
 import {
   addLog,
   db,
@@ -46,7 +46,7 @@ export function createBackupData(): BackupData {
 }
 
 export function backupDir(): string {
-  return path.join(config.dataDir, "backups");
+  return path.join(accountDir(currentAccountId()), "backups");
 }
 
 export function listBackupFiles(): string[] {
@@ -127,16 +127,20 @@ let backupTimer: NodeJS.Timeout | null = null;
 export function startBackupScheduler(): void {
   if (backupTimer) clearInterval(backupTimer);
   const check = () => {
-    const settings = getSettings();
-    if (!settings.backupEnabled) return;
-    const last = Number(getSetting("last_backup_at") ?? 0);
-    const due = Date.now() - last >= settings.backupIntervalHours * 3_600_000;
-    if (due) {
-      try {
-        runBackup("otomatis");
-      } catch (error) {
-        addLog("error", `backup otomatis gagal: ${error instanceof Error ? error.message : "error tidak dikenal"}`);
-      }
+    for (const account of listAccounts()) {
+      runWithAccount(account.id, () => {
+        const settings = getSettings();
+        if (!settings.backupEnabled) return;
+        const last = Number(getSetting("last_backup_at") ?? 0);
+        const due = Date.now() - last >= settings.backupIntervalHours * 3_600_000;
+        if (due) {
+          try {
+            runBackup("otomatis");
+          } catch (error) {
+            addLog("error", `backup otomatis gagal: ${error instanceof Error ? error.message : "error tidak dikenal"}`);
+          }
+        }
+      });
     }
   };
   check();

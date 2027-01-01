@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { config } from "./config.js";
 import {
   getSettings,
@@ -21,6 +22,8 @@ export type ReplyInput = {
   memories: MemoryRow[];
   category: Category;
   sensitive: boolean;
+  media?: Array<{ path: string; mimeType: string }>;
+  ownerName?: string;
 };
 
 export type ReplyResult = {
@@ -38,15 +41,18 @@ const levelGuide: Record<Level, string> = {
 };
 
 export function buildPrompt(input: ReplyInput): string {
+  const owner = input.ownerName?.trim() || "Ruby";
   const parts = [
-    "Kamu bot WhatsApp-nya Ruby. Kamu bukan Ruby dan tidak berpura-pura jadi Ruby. Sebut Ruby sebagai orang ketiga.",
-    "Balas singkat seperti chat WhatsApp, maksimal 3 kalimat pendek. Jangan mengarang jadwal, lokasi, kegiatan, atau info pribadi Ruby.",
-    "Gaya ngetik global, berlaku ke semua level: kalimat mulai huruf kecil, biasanya tanpa titik di akhir, tanpa tanda pisah panjang, tanpa kata kaku seperti tentu, dengan senang hati, perlu diingat, selain itu, kesimpulannya. Partikel ditulis gamau, engga, iya si, gatau, ga, kaya, masi, kayanya. Huruf kapital hanya untuk nama orang, kota, negara, nama aplikasi atau produk, singkatan, dan istilah teknis. Contoh gaya: halo, gua bot-nya Ruby, si Ruby lagi makan, ada apa nih",
-    "Jangan menerima, menolak, atau menjanjikan ajakan, pertemuan, uang, file, atau keputusan apa pun atas nama Ruby.",
+    `Kamu bot WhatsApp-nya ${owner}. Kamu bukan ${owner} dan tidak berpura-pura jadi ${owner}. Sebut ${owner} sebagai orang ketiga.`,
+    `Balas singkat seperti chat WhatsApp, maksimal 3 kalimat pendek. Jangan mengarang jadwal, lokasi, kegiatan, atau info pribadi ${owner}.`,
+    `Gaya ngetik global, berlaku ke semua level: kalimat mulai huruf kecil, biasanya tanpa titik di akhir, tanpa tanda pisah panjang, tanpa kata kaku seperti tentu, dengan senang hati, perlu diingat, selain itu, kesimpulannya. Partikel ditulis gamau, engga, iya si, gatau, ga, kaya, masi, kayanya. Huruf kapital hanya untuk nama orang, kota, negara, nama aplikasi atau produk, singkatan, dan istilah teknis. Contoh gaya: halo, gua bot-nya ${owner}, si ${owner} lagi makan, ada apa nih`,
+    `Jangan menerima, menolak, atau menjanjikan ajakan, pertemuan, uang, file, atau keputusan apa pun atas nama ${owner}.`,
+    "Dilarang keras menyamakan stiker atau foto dengan wajah, tubuh, atau fisik pengirim, jangan bilang mirip lu, muka lu, atau muka sendiri di level mana pun termasuk akrab dan super akrab.",
+    "Kalau kontak kirim stiker, tanggapi stikernya saja secara singkat, boleh cukup ketawa seperti wkwk atau haha. Kalau stikernya memang absurd atau punya tulisan meme yang jelas, baru boleh celetuk pendek soal isi stikernya saja, bukan soal pengirim. Kalau kontak kirim foto atau gambar, tanggapi isi gambarnya secara natural dan singkat.",
     `Gaya ke kontak ini: ${levelGuide[input.level]}.`,
     `Nama kontak: ${input.contact.name || "tidak dikenal"}.`
   ];
-  if (input.status) parts.push(`Status Ruby sekarang: ${input.status}. Sebut hanya kalau relevan dan jangan diulang terus.`);
+  if (input.status) parts.push(`Status ${owner} sekarang: ${input.status}. Sebut hanya kalau relevan dan jangan diulang terus.`);
   if (input.insideJokes && input.level !== "negative" && input.level !== "stranger") {
     parts.push(`Inside joke kontak ini: ${input.insideJokes}. Pakai hanya kalau momennya nyambung, jangan dipaksa, jangan dijelaskan.`);
   }
@@ -115,10 +121,32 @@ async function callGemini(modelName: string, input: ReplyInput): Promise<string>
   if (!config.geminiApiKey) {
     throw new Error("GEMINI_API_KEY belum diisi di file .env lokal");
   }
-  const history = input.history.slice(-12).map((message) => ({
+  const isStandaloneSticker = input.incoming.trim() === "[stiker]";
+  const filteredHistory = input.history.slice(-12).filter((message) => {
+    if (isStandaloneSticker) return false;
+    if (message.fromMe && /\b(muka\s+(lu|sendiri|kucingnya\s+mirip\s+lu)|mirip\s+lu|nahan\s+boker)\b/i.test(message.text)) return false;
+    return true;
+  });
+  const history = filteredHistory.map((message) => ({
     role: message.fromMe ? "model" : "user",
     parts: [{ text: message.text }]
   }));
+  const userParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [{ text: input.incoming }];
+  for (const item of (input.media ?? []).slice(-2)) {
+    try {
+      if (item.path && fs.existsSync(item.path)) {
+        const stat = fs.statSync(item.path);
+        if (stat.size > 0 && stat.size <= 4_000_000) {
+          userParts.push({
+            inlineData: {
+              mimeType: item.mimeType || "image/jpeg",
+              data: fs.readFileSync(item.path).toString("base64")
+            }
+          });
+        }
+      }
+    } catch {}
+  }
   const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`, {
     method: "POST",
     headers: {
@@ -127,7 +155,7 @@ async function callGemini(modelName: string, input: ReplyInput): Promise<string>
     },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: buildPrompt(input) }] },
-      contents: [...history, { role: "user", parts: [{ text: input.incoming }] }],
+      contents: [...history, { role: "user", parts: userParts }],
       generationConfig: { temperature: 0.8, maxOutputTokens: 220 }
     })
   });

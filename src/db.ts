@@ -1,125 +1,23 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
+import {
+  currentAccountId,
+  deleteGlobalSetting,
+  getAccountDb,
+  getGlobalSetting,
+  globalDb,
+  setGlobalSetting
+} from "./accounts.js";
 import { config } from "./config.js";
 import { broadcast } from "./events.js";
 
-fs.mkdirSync(config.dataDir, { recursive: true });
-
-export const db = new Database(path.join(config.dataDir, "bot.db"));
-db.pragma("journal_mode = WAL");
-db.exec(`
-CREATE TABLE IF NOT EXISTS settings (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS chats (
-  jid TEXT PRIMARY KEY,
-  alt_jid TEXT,
-  name TEXT NOT NULL,
-  last_message TEXT NOT NULL DEFAULT '',
-  last_at INTEGER NOT NULL DEFAULT 0,
-  unread INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  wa_id TEXT NOT NULL UNIQUE,
-  chat_jid TEXT NOT NULL,
-  from_me INTEGER NOT NULL DEFAULT 0,
-  sender_name TEXT NOT NULL DEFAULT '',
-  text TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS logs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  level TEXT NOT NULL,
-  message TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS contacts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  phone TEXT NOT NULL DEFAULT '',
-  pn_jid TEXT,
-  lid_jid TEXT,
-  level TEXT NOT NULL DEFAULT 'stranger',
-  inside_jokes TEXT NOT NULL DEFAULT '',
-  notes TEXT NOT NULL DEFAULT '',
-  mode TEXT NOT NULL DEFAULT 'auto',
-  pause_until INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS contacts_phone_unique ON contacts(phone) WHERE phone <> '';
-CREATE UNIQUE INDEX IF NOT EXISTS contacts_pn_unique ON contacts(pn_jid) WHERE pn_jid IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS contacts_lid_unique ON contacts(lid_jid) WHERE lid_jid IS NOT NULL;
-CREATE TABLE IF NOT EXISTS drafts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  chat_jid TEXT NOT NULL,
-  contact_id INTEGER,
-  category TEXT NOT NULL,
-  reason TEXT NOT NULL,
-  incoming_text TEXT NOT NULL,
-  draft_text TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS memories (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  contact_id INTEGER NOT NULL,
-  text TEXT NOT NULL,
-  kind TEXT NOT NULL DEFAULT 'sepele',
-  source TEXT NOT NULL DEFAULT 'chat',
-  created_at INTEGER NOT NULL,
-  expires_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS memory_proposals (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  contact_id INTEGER NOT NULL,
-  text TEXT NOT NULL,
-  kind TEXT NOT NULL DEFAULT 'pribadi',
-  source TEXT NOT NULL DEFAULT 'chat',
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS model_usage (
-  day TEXT NOT NULL,
-  model TEXT NOT NULL,
-  used INTEGER NOT NULL DEFAULT 0,
-  errors INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (day, model)
-);
-CREATE TABLE IF NOT EXISTS request_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  day TEXT NOT NULL,
-  contact_key TEXT NOT NULL,
-  is_admin INTEGER NOT NULL DEFAULT 0,
-  model TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS simulator_examples (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  contact_id INTEGER,
-  level TEXT NOT NULL DEFAULT 'akrab',
-  inside_jokes TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT '',
-  message TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-`);
-
-function ensureColumn(table: string, column: string, definition: string): void {
-  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  if (!columns.some((item) => item.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+export const db: Database.Database = new Proxy({} as Database.Database, {
+  get(_target, prop) {
+    const target = getAccountDb(currentAccountId());
+    const value = Reflect.get(target, prop, target);
+    return typeof value === "function" ? value.bind(target) : value;
   }
-}
-
-ensureColumn("chats", "contact_id", "INTEGER");
-ensureColumn("chats", "archived", "INTEGER NOT NULL DEFAULT 0");
-ensureColumn("chats", "pinned", "INTEGER NOT NULL DEFAULT 0");
-ensureColumn("messages", "category", "TEXT NOT NULL DEFAULT ''");
+});
 
 export type Level = "negative" | "stranger" | "kenalan" | "akrab" | "super";
 export type ContactMode = "auto" | "draft" | "off" | "block";
@@ -134,6 +32,9 @@ export type ModelSetting = {
 
 export type AppSettings = {
   globalMode: "auto" | "draft" | "off";
+  replyScope: "everyone" | "selected";
+  replyAllowedContactIds: number[];
+  replyAllowedPhones: string[];
   replyDelayMinMs: number;
   replyDelayMaxMs: number;
   mergeWindowMs: number;
@@ -141,7 +42,7 @@ export type AppSettings = {
   typingIndicator: boolean;
   splitBubbles: boolean;
   manualPauseMinutes: number;
-  holdBehavior: "draft" | "silent";
+  holdBehavior: "draft" | "silent" | "reply";
   groupMode: "ignore" | "log";
   adminPhone: string;
   contextMessages: number;
@@ -158,6 +59,9 @@ export type AppSettings = {
 
 export const defaultSettings: AppSettings = {
   globalMode: "auto",
+  replyScope: "everyone",
+  replyAllowedContactIds: [],
+  replyAllowedPhones: [],
   replyDelayMinMs: 2500,
   replyDelayMaxMs: 7000,
   mergeWindowMs: 4000,
@@ -165,7 +69,7 @@ export const defaultSettings: AppSettings = {
   typingIndicator: true,
   splitBubbles: true,
   manualPauseMinutes: 30,
-  holdBehavior: "draft",
+  holdBehavior: "silent",
   groupMode: "ignore",
   adminPhone: "",
   contextMessages: 12,
@@ -175,7 +79,7 @@ export const defaultSettings: AppSettings = {
     { name: config.modelSecondary, label: "Gemini 3.1 Flash-Lite", weight: 30, enabled: true, dailyQuota: 500 }
   ],
   quotaWarnPercents: [20, 5],
-  lowQuotaMode: "draft",
+  lowQuotaMode: "normal",
   learningEnabled: true,
   backupEnabled: true,
   backupIntervalHours: 24,
@@ -204,6 +108,10 @@ export type MessageRow = {
   text: string;
   createdAt: number;
   category: string;
+  mediaUrl: string;
+  mediaMime: string;
+  viewOnce: boolean;
+  deletedBySender: boolean;
 };
 
 export type LogRow = { id: number; level: string; message: string; createdAt: number };
@@ -276,25 +184,55 @@ function mergeSettings(input: Partial<AppSettings>): AppSettings {
     models: Array.isArray(input.models) && input.models.length > 0
       ? input.models.map((model, index) => ({ ...(defaultSettings.models[index] ?? defaultSettings.models[0]), ...model }))
       : defaultSettings.models,
-    quotaWarnPercents: Array.isArray(input.quotaWarnPercents) ? input.quotaWarnPercents : defaultSettings.quotaWarnPercents
+    quotaWarnPercents: Array.isArray(input.quotaWarnPercents) ? input.quotaWarnPercents : defaultSettings.quotaWarnPercents,
+    replyScope: input.replyScope === "selected" ? "selected" : "everyone",
+    replyAllowedContactIds: Array.isArray(input.replyAllowedContactIds)
+      ? [...new Set(input.replyAllowedContactIds.map(Number).filter((id) => Number.isFinite(id) && id > 0))]
+      : [],
+    replyAllowedPhones: Array.isArray(input.replyAllowedPhones)
+      ? [...new Set(input.replyAllowedPhones.map((item) => normalizePhone(String(item ?? ""))).filter(Boolean))]
+      : []
   };
   merged.adminPhone = normalizePhone(merged.adminPhone);
   return merged;
 }
 
 export function getSettings(): AppSettings {
+  let accountPart: Partial<AppSettings> = {};
+  let globalPart: Partial<AppSettings> = {};
   const raw = getSetting("app_settings_v2");
-  if (!raw) return mergeSettings({});
-  try {
-    return mergeSettings(JSON.parse(raw) as Partial<AppSettings>);
-  } catch {
-    return mergeSettings({});
+  if (raw) {
+    try {
+      accountPart = JSON.parse(raw) as Partial<AppSettings>;
+    } catch {}
   }
+  const rawGlobal = getGlobalSetting("global_app_settings");
+  if (rawGlobal) {
+    try {
+      globalPart = JSON.parse(rawGlobal) as Partial<AppSettings>;
+    } catch {}
+  }
+  return mergeSettings({
+    ...accountPart,
+    ...(globalPart.theme ? { theme: globalPart.theme } : {}),
+    ...(globalPart.models ? { models: globalPart.models } : {}),
+    ...(globalPart.quotaWarnPercents ? { quotaWarnPercents: globalPart.quotaWarnPercents } : {}),
+    ...(globalPart.lowQuotaMode ? { lowQuotaMode: globalPart.lowQuotaMode } : {})
+  });
 }
 
 export function saveSettings(input: Partial<AppSettings>): AppSettings {
   const merged = mergeSettings({ ...getSettings(), ...input });
   setSetting("app_settings_v2", JSON.stringify(merged));
+  setGlobalSetting("global_app_settings", JSON.stringify({
+    theme: merged.theme,
+    models: merged.models,
+    quotaWarnPercents: merged.quotaWarnPercents,
+    lowQuotaMode: merged.lowQuotaMode
+  }));
+  if (merged.manualPauseMinutes <= 0) {
+    db.prepare("UPDATE contacts SET pause_until = 0 WHERE pause_until > 0").run();
+  }
   addLog("info", "pengaturan diperbarui dari dashboard");
   return merged;
 }
@@ -500,9 +438,10 @@ export function listChats(): ChatRow[] {
 export function listMessages(chatJid: string, limit = 200): MessageRow[] {
   const rows = db.prepare(`
     SELECT id, wa_id AS waId, chat_jid AS chatJid, from_me AS fromMeRaw, sender_name AS senderName,
-      text, created_at AS createdAt, category
+      text, created_at AS createdAt, category, media_url AS mediaUrl, media_mime AS mediaMime,
+      view_once AS viewOnceRaw, deleted_by_sender AS deletedBySenderRaw
     FROM messages WHERE chat_jid = ? ORDER BY created_at DESC, id DESC LIMIT ?
-  `).all(chatJid, limit) as Array<Omit<MessageRow, "fromMe"> & { fromMeRaw: number }>;
+  `).all(chatJid, limit) as Array<Omit<MessageRow, "fromMe" | "deletedBySender" | "viewOnce"> & { fromMeRaw: number; viewOnceRaw: number; deletedBySenderRaw: number }>;
   return rows.reverse().map((row) => ({
     id: row.id,
     waId: row.waId,
@@ -511,7 +450,11 @@ export function listMessages(chatJid: string, limit = 200): MessageRow[] {
     senderName: row.senderName,
     text: row.text,
     createdAt: row.createdAt,
-    category: row.category ?? ""
+    category: row.category ?? "",
+    mediaUrl: row.mediaUrl ?? "",
+    mediaMime: row.mediaMime ?? "",
+    viewOnce: row.viewOnceRaw === 1,
+    deletedBySender: row.deletedBySenderRaw === 1
   }));
 }
 
@@ -529,18 +472,41 @@ export type IncomingMessage = {
   text: string;
   createdAt: number;
   category?: string;
+  mediaUrl?: string;
+  mediaMime?: string;
+  viewOnce?: boolean;
 };
 
 export function saveMessage(input: IncomingMessage): MessageRow | null {
+  const contact = ensureContactForChat(input.chatJid, input.altJid, input.fromMe ? "" : input.chatName);
+  const existingByContact = db.prepare(`
+    SELECT jid, alt_jid AS altJid, name FROM chats
+    WHERE jid = ? OR alt_jid = ? OR (? IS NOT NULL AND (jid = ? OR alt_jid = ?)) OR contact_id = ?
+    ORDER BY last_at DESC LIMIT 1
+  `).get(input.chatJid, input.chatJid, input.altJid, input.altJid, input.altJid, contact.id) as { jid: string; altJid: string | null; name: string } | undefined;
+  const canonicalJid = existingByContact?.jid || input.chatJid;
+  const mergedAltJid = existingByContact && existingByContact.jid !== input.chatJid
+    ? (existingByContact.altJid || input.chatJid)
+    : (input.altJid || existingByContact?.altJid || null);
+
   const insert = db.prepare(`
-    INSERT OR IGNORE INTO messages (wa_id, chat_jid, from_me, sender_name, text, created_at, category)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(input.waId, input.chatJid, input.fromMe ? 1 : 0, input.senderName, input.text, input.createdAt, input.category ?? "");
+    INSERT OR IGNORE INTO messages (wa_id, chat_jid, from_me, sender_name, text, created_at, category, media_url, media_mime, view_once)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    input.waId,
+    canonicalJid,
+    input.fromMe ? 1 : 0,
+    input.senderName,
+    input.text,
+    input.createdAt,
+    input.category ?? "",
+    input.mediaUrl ?? "",
+    input.mediaMime ?? "",
+    input.viewOnce ? 1 : 0
+  );
   if (insert.changes === 0) return null;
 
-  const contact = ensureContactForChat(input.chatJid, input.altJid, input.fromMe ? "" : input.chatName);
-  const existing = db.prepare("SELECT name FROM chats WHERE jid = ?").get(input.chatJid) as { name: string } | undefined;
-  const name = input.chatName || existing?.name || contact.name || input.chatJid.split("@")[0];
+  const name = input.chatName || existingByContact?.name || contact.name || canonicalJid.split("@")[0];
   db.prepare(`
     INSERT INTO chats (jid, alt_jid, name, last_message, last_at, unread, contact_id)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -551,21 +517,34 @@ export function saveMessage(input: IncomingMessage): MessageRow | null {
       last_at = excluded.last_at,
       unread = chats.unread + excluded.unread,
       contact_id = excluded.contact_id
-  `).run(input.chatJid, input.altJid, name, input.text, input.createdAt, input.fromMe ? 0 : 1, contact.id);
+  `).run(canonicalJid, mergedAltJid, name, input.text, input.createdAt, input.fromMe ? 0 : 1, contact.id);
 
   const row: MessageRow = {
     id: Number(insert.lastInsertRowid),
     waId: input.waId,
-    chatJid: input.chatJid,
+    chatJid: canonicalJid,
     fromMe: input.fromMe,
     senderName: input.senderName,
     text: input.text,
     createdAt: input.createdAt,
-    category: input.category ?? ""
+    category: input.category ?? "",
+    mediaUrl: input.mediaUrl ?? "",
+    mediaMime: input.mediaMime ?? "",
+    viewOnce: Boolean(input.viewOnce),
+    deletedBySender: false
   };
   broadcast("message", row);
   broadcast("chats", listChats());
   return row;
+}
+
+export function markMessageDeletedBySender(waId: string, chatJid: string): boolean {
+  const result = db.prepare("UPDATE messages SET deleted_by_sender = 1 WHERE wa_id = ?").run(waId);
+  if (result.changes > 0) {
+    broadcast("message_deleted", { waId, chatJid });
+    return true;
+  }
+  return false;
 }
 
 export function markChatRead(jid: string): void {
@@ -648,14 +627,14 @@ export function todayKey(date = new Date()): string {
 }
 
 export function recordModelUsage(model: string, ok: boolean): void {
-  db.prepare(`
+  globalDb.prepare(`
     INSERT INTO model_usage (day, model, used, errors) VALUES (?, ?, ?, ?)
     ON CONFLICT(day, model) DO UPDATE SET used = used + excluded.used, errors = errors + excluded.errors
   `).run(todayKey(), model, ok ? 1 : 0, ok ? 0 : 1);
 }
 
 export function modelUsedToday(model: string): { used: number; errors: number } {
-  const row = db.prepare("SELECT used, errors FROM model_usage WHERE day = ? AND model = ?").get(todayKey(), model) as { used: number; errors: number } | undefined;
+  const row = globalDb.prepare("SELECT used, errors FROM model_usage WHERE day = ? AND model = ?").get(todayKey(), model) as { used: number; errors: number } | undefined;
   return row ?? { used: 0, errors: 0 };
 }
 
@@ -792,20 +771,20 @@ export function hashPin(pin: string): string {
 
 export function setDashboardPin(pin: string): void {
   if (!pin) {
-    deleteSetting("dashboard_pin_hash");
+    deleteGlobalSetting("dashboard_pin_hash");
     addLog("info", "PIN dashboard dihapus");
     return;
   }
-  setSetting("dashboard_pin_hash", hashPin(pin));
+  setGlobalSetting("dashboard_pin_hash", hashPin(pin));
   addLog("info", "PIN dashboard diperbarui");
 }
 
 export function dashboardPinSet(): boolean {
-  return Boolean(getSetting("dashboard_pin_hash") || config.dashboardPin);
+  return Boolean(getGlobalSetting("dashboard_pin_hash") || config.dashboardPin);
 }
 
 export function verifyDashboardPin(pin: string): boolean {
-  const stored = getSetting("dashboard_pin_hash");
+  const stored = getGlobalSetting("dashboard_pin_hash");
   if (!stored) return Boolean(config.dashboardPin) && pin === config.dashboardPin;
   const [salt, expected] = stored.split(":");
   if (!salt || !expected) return false;
