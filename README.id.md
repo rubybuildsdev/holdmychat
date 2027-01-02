@@ -2,12 +2,12 @@
 
 [English](README.md) | [Bahasa Indonesia](README.id.md)
 
+Wakil balas WhatsApp lokal berbasis Gemini yang jalan di laptop atau PC lewat Node.js dan dashboard web. Mendukung banyak akun dalam satu aplikasi (misal akun utama buat harian dan akun kedua buat OTP, bisnis, atau testing). HoldMyChat mengaku terus terang sebagai bot milik pemilik akun dan menyebut pemiliknya sebagai orang ketiga. Untuk ajakan atau keputusan penting, bot tidak menerima atau menolak atas nama pemilik.
 
 <p align="center">
   <img src="docs/preview-desktop.png" alt="Dashboard HoldMyChat di desktop" width="68%">
   <img src="docs/preview-mobile.png" alt="Dashboard HoldMyChat di mobile" width="24%">
 </p>
-Wakil balas WhatsApp lokal berbasis Gemini yang jalan di laptop atau PC lewat Node.js dan dashboard web. Mendukung banyak akun dalam satu aplikasi (misal akun utama buat harian dan akun kedua buat OTP, bisnis, atau testing). HoldMyChat mengaku terus terang sebagai bot milik pemilik akun dan menyebut pemiliknya sebagai orang ketiga. Untuk ajakan atau keputusan penting, bot tidak menerima atau menolak atas nama pemilik.
 
 ## Quickstart
 
@@ -51,25 +51,38 @@ Buka `http://127.0.0.1:3210` di browser. Klik **sambungkan** (atau **pindai ulan
 
 1. Buka **Kelola akun**, lalu ganti nama pemilik dengan nama kamu (dan label akun seperti Utama atau Kedua).
 2. Buka **Pengaturan > Perilaku balas** untuk memilih **Gaya ngetik bot** (`lu/gue`, `aku/kamu`, `formal`, atau `custom`) dan **Zona waktu** (`WIB`, `WITA`, `WIT`, atau `otomatis`).
-3. Nyalakan saklar bot di tab **Bot** saat sudah siap membalas otomatis.
+3. Nyalakan bot langsung dari tombol di top bar atau saklar di tab **Bot** saat sudah siap membalas otomatis.
 4. Pasang PIN di **Pengaturan > PIN dashboard** kalau mau membuka dashboard dari HP lewat Tailscale.
 
 ## Fitur
 
-- Multi-akun terpisah di `data/accounts/<id>/` dengan saklar bot yang terpisah dari koneksi WhatsApp. Chat pribadi tetap masuk dashboard walau bot mati, sedangkan pesan grup bisa diabaikan atau dicatat di log saja.
-- Target balas punya tiga mode: `semua orang`, `hanya terpilih` (kontak dan nomor tambahan), dan `kecuali`.
+- Multi-akun terpisah di `data/accounts/<id>/` dengan tombol nyala/mati bot satu klik di top bar yang terpisah dari koneksi WhatsApp. Chat pribadi tetap masuk dashboard walau bot mati, sedangkan pesan grup bisa diabaikan atau dicatat di log saja.
+- Target balas punya tiga mode: `semua orang`, `hanya terpilih` (kontak dan nomor tambahan), dan `kecuali`, dengan pintasan status dan target balas langsung di sidebar Chat.
+- Sinkronisasi riwayat WhatsApp saat offline: pesan yang dikirim atau masuk di HP ketika dashboard mati ikut tersinkron saat nyambung lagi tanpa memicu balasan otomatis pada pesan lama.
+- Sinkronisasi kontak buku telepon dan LID otomatis dari WhatsApp (`messaging-history.set`, `contacts.upsert`, `contacts.update`, `lid-mapping.update`). Kontak LID dan nomor HP yang dobel otomatis digabung tanpa menimpa editan manual, sedangkan akun sistem (`0@s.whatsapp.net`) dan Meta AI (`13135550002`) otomatis disaring.
+- Pencarian global di sidebar Chat untuk mencari nama chat, kontak, dan seluruh isi pesan di SQLite, dibagi ke bagian chat dan pesan dengan sorotan kata yang langsung melompat ke bubble pesannya saat diklik.
+- Kotak cari di tab Kontak, daftar sidebar hingga 300 chat, dan index SQLite pada tabel `messages`, `chats`, dan `contacts` supaya buka chat dan pencarian tetap ringan.
 - Gaya ngetik bisa dipilih langsung dari Pengaturan: santai (`lu/gue`), ramah (`aku/kamu`), formal/bisnis (`saya/Anda`), atau tulis instruksi gaya custom sendiri.
 - Zona waktu bisa diatur ke `WIB`, `WITA`, `WIT`, atau otomatis mengikuti sistem supaya bot tahu jam dan tanggal saat ini ketika relevan.
-- Prompt Gemini mendukung lima level kedekatan per kontak, catatan kontak, inside joke, dan ingatan relevan.
-- Status pemilik (`Status lu`) bisa diganti cepat dari bar di sidebar Chat. Klik buat buka popup, pilih preset biar langsung aktif, atau ketik status custom dengan batas waktu.
+- Prompt Gemini mendukung lima level kedekatan per kontak, catatan kontak, inside joke, ingatan relevan, dan batas prompt-injection untuk data kontak dari luar.
+- Status pemilik (`Status lu`) bisa diganti cepat dari baris di sidebar Chat. Klik buat buka popup, pilih preset biar langsung aktif, atau ketik status custom dengan batas waktu.
 - Otak keputusan memilah pesan santai, info, ajakan, sensitif, dan spam. Ajakan dan topik sensitif ditahan sesuai pengaturan.
 - Pesan beruntun digabung, jeda balas diacak, tanda dibaca dan indikator mengetik bisa diatur. Saat pecah bubble aktif, baris baru (`\n`) otomatis dikirim sebagai bubble terpisah dan baris di atas 180 huruf dipecah per kalimat (maksimal 4 bubble).
-- Dashboard mendukung balas (quote) pesan tertentu, reaksi emoji, simpan stiker masuk ke koleksi bot, dan cek status online singkat yang langsung kembali offline.
+- Dashboard mendukung balas (quote) pesan tertentu, reaksi emoji (tersinkron tanpa nyasar jadi bubble `[reaksi]`), simpan stiker masuk ke koleksi bot, dan cek status online singkat yang langsung kembali offline.
 - Auto-stiker memakai koleksi lokal (`[stiker:ID]`) dengan cooldown 3 menit per chat dan otomatis dilewati kalau pesan masuk cuma tawa pendek (`wkwk`, `haha`, `ngakak`). Untuk stiker masuk tanpa teks, bot hanya memberi reaksi singkat tanpa mendeskripsikan gambarnya.
 - Rasio bobot dan status aktif model AI diatur per akun, sementara kuota harian tersinkron secara global karena memakai satu API key.
 - Auto-learning dua lapis: info ringan tersimpan otomatis, info pribadi menunggu persetujuan di dashboard.
+- Keamanan dashboard: batas gagal login PIN (5 kali per 15 menit), sesi berlaku 7 hari, sesi lama otomatis keluar saat PIN diganti, media sekali lihat tidak ditulis ke disk, dan shutdown bersih saat `SIGINT`/`SIGTERM`.
 - Menu Tema terpisah menjadi Mode (`terang` atau `gelap`) dan Palet (`WhatsApp`, `Midnight`, `Sakura`, `Ocean`) dengan color picker hex, tombol reset warna, dan auto-save.
 - Backup otomatis menyimpan pengaturan, kontak, persona, dan ingatan tanpa menyertakan API key, sesi WhatsApp, atau isi chat.
+
+## Jalan otomatis di background Windows
+
+Supaya HoldMyChat otomatis aktif saat login Windows tanpa jendela terminal terbuka:
+
+1. Jalankan `npm run build`.
+2. Buat file `scripts/run-hidden.vbs` yang menjalankan `node dist\index.js` di folder proyek.
+3. Taruh shortcut ke `wscript.exe "C:\Users\<user-kamu>\holdmychat\scripts\run-hidden.vbs"` di folder Startup Windows (`shell:startup`).
 
 ## Akses dari HP lewat Tailscale
 
@@ -112,7 +125,7 @@ Tes memakai model mock dan pengirim mock, jadi tidak butuh API key asli dan tida
 
 ## Uninstall bersih
 
-1. Hentikan proses yang sedang berjalan dengan `Ctrl+C` (atau matikan dan hapus task di Task Scheduler kalau sebelumnya dibuat otomatis).
+1. Hentikan proses yang sedang berjalan dengan `Ctrl+C` (atau hentikan proses `node.exe` di background lalu hapus shortcut Startup / task Task Scheduler kalau sebelumnya dibuat otomatis).
 2. Di HP, buka WhatsApp > **Perangkat Tertaut**, lalu keluar dari sesi HoldMyChat.
 3. Hapus folder proyek beserta folder lokal `data`, file `.env`, dan `node_modules`:
 
