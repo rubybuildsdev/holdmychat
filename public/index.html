@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <title>HoldMyChat</title>
-  <link rel="stylesheet" href="/styles.css?v=20270102-6">
+  <link rel="stylesheet" href="/styles.css?v=20270102-13">
 </head>
 <body data-mobile-view="chat" data-view="chat" data-preset="whatsapp" data-mode="light">
   <header class="topbar">
@@ -24,7 +24,7 @@
         </svg>
       </button>
       <button id="connectToggleBtn" type="button" class="connect-btn" data-action="connection-toggle">sambungkan</button>
-      <button id="botBadge" type="button" class="badge off" data-action="open-bot" title="Buka kontrol bot">bot mati</button>
+      <button id="botBadge" type="button" class="badge off" data-action="bot-toggle" aria-pressed="false" title="Klik untuk nyalakan bot">bot mati</button>
       <button id="logoutButton" type="button" class="ghost hidden">keluar</button>
     </div>
   </header>
@@ -64,7 +64,6 @@
       <div class="search-row">
         <input id="chatSearch" type="search" placeholder="cari nama atau isi chat" autocomplete="off">
       </div>
-      <div id="chatStatusBar"></div>
       <div id="statusQuickBar"></div>
       <div id="qrBox" class="qr-box hidden">
         <img id="qrImage" alt="QR WhatsApp">
@@ -171,6 +170,6 @@
   <div id="quotaPopover" class="quota-popover hidden" aria-hidden="true"></div>
   <div id="toast" class="toast hidden" role="status"></div>
 
-  <script src="/app.js?v=20270102-7"></script>
+  <script src="/app.js?v=20270102-15"></script>
 </body>
 </html>

@@ -67,6 +67,7 @@ const ui = {
   messages: [],
   tab: "kontrol",
   search: "",
+  contactSearch: "",
   selectedContactId: null,
   contactView: "list",
   showArchived: false,
@@ -76,6 +77,7 @@ const ui = {
   presenceByJid: new Map(),
   searchQuery: "",
   searchIndex: 0,
+  globalSearch: { query: "", chats: [], messages: [], loading: false },
   simResults: [],
   simBusy: false
 };
@@ -83,6 +85,8 @@ const dirtyGuards = new Set();
 let toastTimer = null;
 let stateTimer = null;
 let eventSource = null;
+let globalSearchTimer = null;
+let globalSearchSeq = 0;
 
 const el = (id) => document.getElementById(id);
 
@@ -211,25 +215,71 @@ function isChatAllowedByScope(chat, contact) {
 
 async function syncAllowedListWithMode(contactId, mode) {
   const current = settings();
-  const inAllowed = current.replyAllowedContactIds.includes(contactId);
-  const inExcluded = current.replyExcludedContactIds.includes(contactId);
+  const contact = contactById(contactId);
+  const phone = contact && contact.phone ? contact.phone : "";
+  const inAllowed = current.replyAllowedContactIds.includes(contactId) || (Boolean(phone) && current.replyAllowedPhones.includes(phone));
+  const inExcluded = current.replyExcludedContactIds.includes(contactId) || (Boolean(phone) && current.replyExcludedPhones.includes(phone));
   if ((mode === "off" || mode === "block") && inAllowed) {
-    const nextIds = current.replyAllowedContactIds.filter((item) => item !== contactId);
-    const data = await api("PUT", "/api/settings", { ...current, replyAllowedContactIds: nextIds });
+    const next = {
+      ...current,
+      replyAllowedContactIds: current.replyAllowedContactIds.filter((item) => item !== contactId),
+      replyAllowedPhones: phone ? current.replyAllowedPhones.filter((item) => item !== phone) : current.replyAllowedPhones
+    };
+    const data = await api("POST", "/api/settings", { settings: next });
     applyState(data, ["kontrolTop"]);
-  } else if (mode === "auto" && current.replyScope === "selected" && !inAllowed) {
-    const nextIds = [...current.replyAllowedContactIds, contactId];
-    const data = await api("PUT", "/api/settings", { ...current, replyAllowedContactIds: nextIds });
-    applyState(data, ["kontrolTop"]);
-  } else if ((mode === "off" || mode === "block") && current.replyScope === "except" && !inExcluded) {
-    const nextIds = [...current.replyExcludedContactIds, contactId];
-    const data = await api("PUT", "/api/settings", { ...current, replyExcludedContactIds: nextIds });
-    applyState(data, ["kontrolTop"]);
-  } else if (mode === "auto" && current.replyScope === "except" && inExcluded) {
-    const nextIds = current.replyExcludedContactIds.filter((item) => item !== contactId);
-    const data = await api("PUT", "/api/settings", { ...current, replyExcludedContactIds: nextIds });
-    applyState(data, ["kontrolTop"]);
+    return "removed_allowed";
   }
+  if (mode === "auto" && current.replyScope === "selected" && !inAllowed) {
+    const next = {
+      ...current,
+      replyAllowedContactIds: [...current.replyAllowedContactIds, contactId]
+    };
+    const data = await api("POST", "/api/settings", { settings: next });
+    applyState(data, ["kontrolTop"]);
+    return "added_allowed";
+  }
+  if ((mode === "off" || mode === "block") && current.replyScope === "except" && !inExcluded) {
+    const next = {
+      ...current,
+      replyExcludedContactIds: [...current.replyExcludedContactIds, contactId]
+    };
+    const data = await api("POST", "/api/settings", { settings: next });
+    applyState(data, ["kontrolTop"]);
+    return "added_excluded";
+  }
+  if (mode === "auto" && current.replyScope === "except" && inExcluded) {
+    const next = {
+      ...current,
+      replyExcludedContactIds: current.replyExcludedContactIds.filter((item) => item !== contactId),
+      replyExcludedPhones: phone ? current.replyExcludedPhones.filter((item) => item !== phone) : current.replyExcludedPhones
+    };
+    const data = await api("POST", "/api/settings", { settings: next });
+    applyState(data, ["kontrolTop"]);
+    return "removed_excluded";
+  }
+  return "";
+}
+
+function modeChangeToast(name, nextMode, syncResult) {
+  if (syncResult === "removed_excluded") return name + " dikeluarkan dari pengecualian, mode balas jadi auto";
+  if (syncResult === "added_excluded") return name + " masuk pengecualian, mode balas jadi diam";
+  if (syncResult === "added_allowed") return name + " masuk daftar terpilih, mode balas jadi auto";
+  if (syncResult === "removed_allowed") return name + " dihapus dari daftar terpilih, mode balas jadi diam";
+  return "mode balas " + name + " jadi " + MODE_LABELS[nextMode];
+}
+
+function botModeDetail() {
+  const current = settings();
+  if (current.globalMode === "off") return "mode global diam";
+  const allowedCount = current.replyAllowedContactIds.length + current.replyAllowedPhones.length;
+  const excludedCount = current.replyExcludedContactIds.length + current.replyExcludedPhones.length;
+  if (current.replyScope === "selected") return "hanya terpilih (" + allowedCount + ")";
+  if (current.replyScope === "except") return excludedCount > 0 ? "semua kecuali " + excludedCount : "semua orang (mode kecuali)";
+  return "semua orang";
+}
+
+function botToggleToast(enabled) {
+  return enabled ? "bot nyala · " + botModeDetail() : "bot mati · chat tetap masuk";
 }
 
 async function ensureContactAutoMode(contact) {
@@ -550,7 +600,7 @@ async function sendReactionFor(waId, emoji) {
   }
 }
 
-async function loadMessages(jid) {
+async function loadMessages(jid, limit = 200) {
   if (!jid) {
     ui.messages = [];
     ui.replyTarget = null;
@@ -565,12 +615,18 @@ async function loadMessages(jid) {
   }
   ui.reactPickerWaId = null;
   try {
-    const data = await api("GET", "/api/messages?jid=" + encodeURIComponent(jid));
+    const queryLimit = limit > 200 ? "&limit=" + encodeURIComponent(String(limit)) : "";
+    const data = await api("GET", "/api/messages?jid=" + encodeURIComponent(jid) + queryLimit);
     if (ui.activeJid !== jid) return;
     ui.messages = Array.isArray(data.messages) ? data.messages : [];
     renderMessages();
   } catch (error) {
-    toast("gagal memuat pesan");
+    if (error && error.status === 401) {
+      S.auth = { pinSet: true, authenticated: false };
+      renderAuth();
+      return;
+    }
+    toast(error && error.message ? error.message : "gagal memuat pesan");
   }
 }
 
@@ -743,6 +799,10 @@ async function switchAccount(nextId) {
   ui.selectMode = false;
   ui.selectedMessages.clear();
   ui.searchQuery = "";
+  ui.search = "";
+  ui.contactSearch = "";
+  ui.globalSearch = { query: "", chats: [], messages: [], loading: false };
+  if (el("chatSearch")) el("chatSearch").value = "";
   ui.simResults = [];
   dirtyGuards.clear();
   closeInfoDrawer();
@@ -766,8 +826,11 @@ function renderConnection() {
   const showQr = state === "qr" && S.connection.qrDataUrl;
   el("qrBox").classList.toggle("hidden", !showQr);
   if (showQr && el("qrImage").src !== S.connection.qrDataUrl) el("qrImage").src = S.connection.qrDataUrl;
-  el("botBadge").textContent = S.botEnabled ? "bot nyala" : "bot mati";
-  el("botBadge").classList.toggle("off", !S.botEnabled);
+  const badge = el("botBadge");
+  badge.textContent = S.botEnabled ? "bot nyala" : "bot mati";
+  badge.classList.toggle("off", !S.botEnabled);
+  badge.setAttribute("aria-pressed", S.botEnabled ? "true" : "false");
+  badge.title = S.botEnabled ? "Klik untuk matikan bot" : "Klik untuk nyalakan bot";
   const btn = el("connectToggleBtn");
   if (btn) {
     const isActive = ["open", "connecting", "qr", "starting"].includes(state);
@@ -784,50 +847,45 @@ function renderTabBadges() {
 }
 
 function renderChats() {
-  const statusBar = el("chatStatusBar");
-  if (statusBar) {
+  const statusQuick = el("statusQuickBar");
+  if (statusQuick) {
     const current = settings();
     const allowedCount = current.replyAllowedContactIds.length + current.replyAllowedPhones.length;
     const excludedCount = current.replyExcludedContactIds.length + current.replyExcludedPhones.length;
     const scopeLabel = current.replyScope === "selected"
-      ? "hanya terpilih (" + allowedCount + ")"
+      ? "terpilih (" + allowedCount + ")"
       : current.replyScope === "except"
         ? "kecuali (" + excludedCount + ")"
-        : "semua orang";
-    const statusClass = S.botEnabled ? "is-on" : "is-off";
-    const statusTitle = S.botEnabled ? "bot nyala" : "bot mati";
-    const statusHint = S.botEnabled ? "balas otomatis aktif" : "tidak membalas";
-    statusBar.innerHTML = `<button type="button" class="chat-status-btn ${statusClass}" data-action="open-bot"><span class="chat-status-body"><span class="chat-status-head"><span class="chat-status-dot" aria-hidden="true"></span><strong class="chat-status-title">${statusTitle}</strong><span class="chat-status-hint">${statusHint}</span></span><span class="chat-status-meta">${esc(scopeLabel)}</span></span><span class="chat-status-arrow">&#8250;</span></button>`;
-  }
-  const statusQuick = el("statusQuickBar");
-  if (statusQuick) {
+        : "semua";
     const st = S.rubyStatus || { status: "", expiresAt: null };
     const hasStatus = Boolean(st.status);
-    const expiryText = hasStatus ? (st.expiresAt ? "sampai " + fmtTime(st.expiresAt) : "aktif") : "ubah";
-    statusQuick.innerHTML = `<button type="button" class="status-quick-btn ${hasStatus ? "has-status" : ""}" data-action="status-modal-open"><span class="status-quick-body"><span class="status-quick-label">status lu</span><span class="status-quick-val">${hasStatus ? esc(st.status) : "kosong, ketuk buat atur"}</span></span><span class="status-quick-meta">${esc(expiryText)} &#8250;</span></button>`;
+    const statusText = hasStatus
+      ? `status: <strong>${esc(st.status)}</strong>${st.expiresAt ? ` <span class="muted">(${esc(fmtTime(st.expiresAt))})</span>` : ""}`
+      : `status: <span class="muted">kosong</span>`;
+    statusQuick.innerHTML = `<div class="status-quick-row"><button type="button" class="status-quick-main" data-action="status-modal-open"><span class="status-quick-dot ${hasStatus ? "is-active" : ""}" aria-hidden="true"></span><span class="status-quick-text">${statusText}</span></button><button type="button" class="status-quick-scope" data-action="open-bot" title="Atur target balas">${esc(scopeLabel)} &#8250;</button></div>`;
   }
-  const query = ui.search.trim().toLowerCase();
+  const rawQuery = ui.search.trim();
+  const query = rawQuery.toLowerCase();
   const archivedCount = S.chats.filter((chat) => chat.archived).length;
-  const chats = S.chats.filter((chat) => {
-    if (chat.archived && !ui.showArchived && !query) return false;
-    if (!query) return true;
-    return (chatDisplayName(chat) + " " + (chat.lastMessage || "")).toLowerCase().includes(query);
-  });
   el("chatCount").textContent = S.chats.length + " chat";
-  el("emptyChats").classList.toggle("hidden", chats.length > 0);
-  el("emptyChats").textContent = S.chats.length ? "ga ada yang cocok" : "belum ada chat masuk";
-  const archivedRow = archivedCount && !query ? `<button type="button" class="archived-row" data-action="toggle-archived"><span class="menu-icon">${MENU_ICONS.archive}</span>diarsipkan<span class="archived-count">${archivedCount}</span><span class="archived-chevron">${ui.showArchived ? "&#9650;" : "&#9660;"}</span></button>` : "";
-  el("chatList").innerHTML = archivedRow + chats.map((chat) => {
+
+  const renderChatRow = (chat) => {
     const name = chatDisplayName(chat);
     const contact = contactForChat(chat);
     const initial = (name || "?").trim().slice(0, 1).toUpperCase() || "?";
+    const replyState = chat.replyState || (contact && contact.mode === "block" ? "block" : (contact && contact.mode === "off") || !isChatAllowedByScope(chat, contact) ? "silent" : "auto");
+    const stateTag = replyState === "block"
+      ? `<span class="chat-state is-block" title="Kontak diblokir" aria-label="Kontak diblokir">${MENU_ICONS.block}</span>`
+      : replyState === "silent"
+        ? `<span class="chat-state" title="Bot diam" aria-label="Bot diam">${MENU_ICONS.mute}</span>`
+        : "";
     return `
       <button type="button" class="chat-item ${chat.jid === ui.activeJid ? "active" : ""}" data-action="chat-open" data-jid="${esc(chat.jid)}">
         <span class="chat-avatar" ${avatarStyle(name)}>${esc(initial)}</span>
         <span class="chat-main">
           <span class="chat-name-row">
             <span class="chat-name">${esc(name)}</span>
-            ${contact && contact.mode !== "auto" && contact.mode !== "draft" ? `<span class="chip ${contact.mode === "block" ? "danger-chip" : "warn"}">${esc(MODE_LABELS[contact.mode] || contact.mode)}</span>` : (settings().replyScope === "selected" && !isChatAllowedByScope(chat, contact) ? `<span class="chip">tidak dipilih</span>` : (settings().replyScope === "except" && !isChatAllowedByScope(chat, contact) ? `<span class="chip warn">dikecualikan</span>` : ""))}
+            ${stateTag}
           </span>
           <span class="chat-preview">${esc(chat.lastMessage || "")}</span>
         </span>
@@ -837,7 +895,124 @@ function renderChats() {
           ${chat.pinned ? `<span class="pin-mark">${MENU_ICONS.pin}</span>` : ""}
         </span>
       </button>`;
-  }).join("");
+  };
+
+  if (!query) {
+    const chats = S.chats.filter((chat) => !chat.archived || ui.showArchived);
+    el("emptyChats").classList.toggle("hidden", chats.length > 0);
+    el("emptyChats").textContent = S.chats.length ? "ga ada yang cocok" : "belum ada chat masuk";
+    const archivedRow = archivedCount ? `<button type="button" class="archived-row" data-action="toggle-archived"><span class="menu-icon">${MENU_ICONS.archive}</span>diarsipkan<span class="archived-count">${archivedCount}</span><span class="archived-chevron">${ui.showArchived ? "&#9650;" : "&#9660;"}</span></button>` : "";
+    el("chatList").innerHTML = archivedRow + chats.map(renderChatRow).join("");
+    return;
+  }
+
+  const remoteReady = ui.globalSearch.query === rawQuery && !ui.globalSearch.loading;
+  const matchedChats = remoteReady
+    ? ui.globalSearch.chats
+    : S.chats.filter((chat) => chatDisplayName(chat).toLowerCase().includes(query));
+  const matchedMessages = remoteReady ? ui.globalSearch.messages : [];
+  const totalHits = matchedChats.length + matchedMessages.length;
+
+  if (ui.globalSearch.loading && !totalHits) {
+    el("emptyChats").classList.remove("hidden");
+    el("emptyChats").textContent = "mencari pesan...";
+    el("chatList").innerHTML = "";
+    return;
+  }
+
+  el("emptyChats").classList.toggle("hidden", totalHits > 0);
+  el("emptyChats").textContent = "ga ada yang cocok";
+
+  const parts = [];
+  if (matchedChats.length) {
+    parts.push(`<div class="search-group-title">chat</div>`);
+    parts.push(matchedChats.map(renderChatRow).join(""));
+  }
+  if (matchedMessages.length) {
+    parts.push(`<div class="search-group-title">pesan</div>`);
+    parts.push(matchedMessages.map((msg) => {
+      const name = msg.chatName || msg.chatJid;
+      const initial = (name || "?").trim().slice(0, 1).toUpperCase() || "?";
+      const prefix = msg.fromMe ? "kamu: " : "";
+      return `
+        <button type="button" class="chat-item" data-action="search-open-msg" data-jid="${esc(msg.chatJid)}" data-message-id="${esc(msg.id)}" data-wa-id="${esc(msg.waId)}">
+          <span class="chat-avatar" ${avatarStyle(name)}>${esc(initial)}</span>
+          <span class="chat-main">
+            <span class="chat-name-row">
+              <span class="chat-name">${esc(name)}</span>
+            </span>
+            <span class="chat-preview">${prefix}${highlightSnippet(msg.text, rawQuery)}</span>
+          </span>
+          <span class="chat-side">
+            <span class="chat-time">${esc(fmtChatTime(msg.createdAt))}</span>
+          </span>
+        </button>`;
+    }).join(""));
+  }
+  el("chatList").innerHTML = parts.join("");
+}
+
+function highlightSnippet(text, query) {
+  const raw = String(text || "");
+  const q = String(query || "").trim();
+  if (!q) return esc(raw);
+  const idx = raw.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return esc(raw);
+  let start = 0;
+  let prefix = "";
+  if (idx > 28) {
+    start = Math.max(0, idx - 22);
+    prefix = "...";
+  }
+  const sliced = raw.slice(start, start + 140);
+  const relIdx = idx - start;
+  const before = sliced.slice(0, relIdx);
+  const match = sliced.slice(relIdx, relIdx + q.length);
+  const after = sliced.slice(relIdx + q.length);
+  return prefix + esc(before) + `<mark class="search-mark">${esc(match)}</mark>` + esc(after);
+}
+
+function runGlobalSearch(rawValue) {
+  const q = String(rawValue || "").trim();
+  clearTimeout(globalSearchTimer);
+  if (!q) {
+    globalSearchSeq += 1;
+    ui.globalSearch = { query: "", chats: [], messages: [], loading: false };
+    renderChats();
+    return;
+  }
+  ui.globalSearch = { query: q, chats: ui.globalSearch.query === q ? ui.globalSearch.chats : [], messages: ui.globalSearch.query === q ? ui.globalSearch.messages : [], loading: true };
+  renderChats();
+  const seq = ++globalSearchSeq;
+  globalSearchTimer = setTimeout(async () => {
+    try {
+      const data = await api("GET", "/api/search?q=" + encodeURIComponent(q));
+      if (seq !== globalSearchSeq || ui.search.trim() !== q) return;
+      ui.globalSearch = {
+        query: q,
+        chats: Array.isArray(data.chats) ? data.chats : [],
+        messages: Array.isArray(data.messages) ? data.messages : [],
+        loading: false
+      };
+      renderChats();
+    } catch {
+      if (seq !== globalSearchSeq) return;
+      ui.globalSearch.loading = false;
+      renderChats();
+    }
+  }, 180);
+}
+
+function flashBubbleById(messageId, waId) {
+  const nodes = [...document.querySelectorAll(".bubble[data-message-id]")];
+  const targetNode = nodes.find((node) => (messageId && node.dataset.messageId === String(messageId)) || (waId && node.dataset.waId === waId));
+  if (!targetNode) return false;
+  targetNode.scrollIntoView({ behavior: "smooth", block: "center" });
+  targetNode.classList.remove("quote-flash");
+  void targetNode.offsetWidth;
+  targetNode.classList.add("quote-flash");
+  setTimeout(() => targetNode.classList.remove("quote-flash"), 1600);
+  return true;
 }
 
 function renderConversationHead() {
@@ -1205,7 +1380,7 @@ function renderKontrolTop() {
       <label class="switch-row">
         <span class="switch-text">
           <strong>${S.botEnabled ? "bot nyala" : "bot mati"}</strong>
-          <small>chat tetap masuk walau bot mati</small>
+          <small>${S.botEnabled ? "aktif membalas: " + esc(botModeDetail()) : "chat tetap masuk walau bot mati"}</small>
         </span>
         <input id="botSwitch" type="checkbox" ${S.botEnabled ? "checked" : ""}>
         <span class="switch"></span>
@@ -1529,25 +1704,55 @@ function renderKontakAdd() {
 }
 
 function renderKontakList() {
-  el("kontakList").innerHTML = `
-    <div class="block">
-      <div class="block-head"><h3>Kontak tersimpan</h3><span class="muted">${S.contacts.length} orang</span></div>
-      ${S.contacts.length ? S.contacts.map((contact) => `
-        <div class="contact-item ${contact.id === ui.selectedContactId ? "active" : ""}">
-          <span class="chat-avatar" ${avatarStyle(contact.name)}>${esc((contact.name || "?").trim().slice(0, 1).toUpperCase() || "?")}</span>
-          <span class="chat-main">
-            <span class="chat-name-row">
-              <span class="chat-name">${esc(contact.name)}</span>
-              ${S.proposals.some((item) => item.contactId === contact.id) ? `<span class="chip warn">usulan</span>` : ""}
-            </span>
-            <span class="contact-sub">${esc(maskPhone(contact.phone))}, ${esc(LEVEL_LABELS[contact.level] || contact.level)}, mode ${esc(MODE_LABELS[contact.mode] || contact.mode)}</span>
+  const existingInput = el("contactSearch");
+  if (!existingInput) {
+    el("kontakList").innerHTML = `
+      <div class="block">
+        <div class="block-head"><h3>Kontak tersimpan</h3><span id="kontakCount" class="muted"></span></div>
+        <div class="contact-search-wrap">
+          <input id="contactSearch" type="search" placeholder="cari nama atau nomor kontak" value="${esc(ui.contactSearch)}" autocomplete="off">
+        </div>
+        <div id="kontakRows"></div>
+      </div>`;
+  } else if (existingInput.value !== ui.contactSearch) {
+    existingInput.value = ui.contactSearch;
+  }
+  renderKontakRows();
+}
+
+function renderKontakRows() {
+  const rowsBox = el("kontakRows");
+  const countEl = el("kontakCount");
+  if (!rowsBox) return;
+  const q = ui.contactSearch.trim().toLowerCase();
+  const filtered = q
+    ? S.contacts.filter((contact) => ((contact.name || "") + " " + (contact.phone || "")).toLowerCase().includes(q))
+    : S.contacts;
+  if (countEl) {
+    countEl.textContent = q ? `${filtered.length} dari ${S.contacts.length} orang` : `${S.contacts.length} orang`;
+  }
+  rowsBox.innerHTML = filtered.length ? filtered.map((contact) => {
+    const subParts = [
+      maskPhone(contact.phone),
+      LEVEL_LABELS[contact.level] || contact.level,
+      "mode " + (MODE_LABELS[contact.mode] || contact.mode)
+    ].filter(Boolean);
+    return `
+      <div class="contact-item ${contact.id === ui.selectedContactId ? "active" : ""}">
+        <span class="chat-avatar" ${avatarStyle(contact.name)}>${esc((contact.name || "?").trim().slice(0, 1).toUpperCase() || "?")}</span>
+        <span class="chat-main">
+          <span class="chat-name-row">
+            <span class="chat-name">${esc(contact.name)}</span>
+            ${S.proposals.some((item) => item.contactId === contact.id) ? `<span class="chip warn">usulan</span>` : ""}
           </span>
-          <div class="contact-actions">
-            <button type="button" class="small contact-chat-btn" data-action="contact-open-chat" data-id="${esc(contact.id)}">buka chat</button>
-            <button type="button" class="small" data-action="contact-select" data-id="${esc(contact.id)}">edit kontak</button>
-          </div>
-        </div>`).join("") : `<p class="muted">belum ada kontak</p>`}
-    </div>`;
+          <span class="contact-sub">${esc(subParts.join(", "))}</span>
+        </span>
+        <div class="contact-actions">
+          <button type="button" class="small contact-chat-btn" data-action="contact-open-chat" data-id="${esc(contact.id)}">buka chat</button>
+          <button type="button" class="small" data-action="contact-select" data-id="${esc(contact.id)}">edit kontak</button>
+        </div>
+      </div>`;
+  }).join("") : `<p class="muted">${S.contacts.length ? "ga ada kontak yang cocok" : "belum ada kontak"}</p>`;
 }
 
 function renderKontakDetail() {
@@ -2172,6 +2377,17 @@ const actions = {
       await saveThemePatch(nextTheme);
     }
   },
+  "bot-toggle": async (target) => {
+    const enabled = !S.botEnabled;
+    target.disabled = true;
+    try {
+      const data = await api("POST", "/api/bot", { enabled });
+      applyState(data, []);
+      toast(botToggleToast(enabled));
+    } finally {
+      target.disabled = false;
+    }
+  },
   "open-bot": async () => {
     openPanel("kontrol");
   },
@@ -2201,6 +2417,27 @@ const actions = {
     renderChats();
     renderConversationHead();
     await loadMessages(ui.activeJid);
+    await runAction(async () => {
+      const data = await api("POST", "/api/read", { jid: ui.activeJid });
+      if (data) applyState(data, []);
+    });
+  },
+  "search-open-msg": async (target) => {
+    const jid = target.dataset.jid;
+    const messageId = target.dataset.messageId || "";
+    const waId = target.dataset.waId || "";
+    if (!jid) return;
+    ui.activeJid = jid;
+    closeInfoDrawer(true);
+    enterMobileChat();
+    renderChats();
+    renderConversationHead();
+    await loadMessages(jid, 200);
+    if (ui.activeJid !== jid) return;
+    if (!flashBubbleById(messageId, waId)) {
+      await loadMessages(jid, 2000);
+      if (ui.activeJid === jid) flashBubbleById(messageId, waId);
+    }
     await runAction(async () => {
       const data = await api("POST", "/api/read", { jid: ui.activeJid });
       if (data) applyState(data, []);
@@ -2728,7 +2965,9 @@ const MENU_ICONS = {
   archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>',
   pin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 3h6l1 7 3 3H5l3-3z"/></svg>',
   clear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>',
-  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+  mute: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.89 17.89 0 0 1 18 8"/><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.33-5"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
+  block: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>'
 };
 
 function closeChatMenu() {
@@ -2769,17 +3008,19 @@ function openChatMenu(jid, x, y) {
     if (modeButton && contact) {
       closeChatMenu();
       const nextMode = modeButton.dataset.menuMode;
-      const data = await api("PUT", "/api/contacts/" + contact.id, {
-        name: contact.name,
-        phone: contact.phone || "",
-        level: contact.level,
-        insideJokes: contact.insideJokes || "",
-        notes: contact.notes || "",
-        mode: nextMode
+      await runAction(async () => {
+        const data = await api("PUT", "/api/contacts/" + contact.id, {
+          name: contact.name,
+          phone: contact.phone || "",
+          level: contact.level,
+          insideJokes: contact.insideJokes || "",
+          notes: contact.notes || "",
+          mode: nextMode
+        });
+        applyState(data);
+        const syncResult = await syncAllowedListWithMode(contact.id, nextMode);
+        toast(modeChangeToast(contact.name, nextMode, syncResult));
       });
-      applyState(data);
-      await syncAllowedListWithMode(contact.id, nextMode);
-      toast("mode balas " + contact.name + " jadi " + MODE_LABELS[nextMode]);
       return;
     }
     if (!button) return;
@@ -2873,7 +3114,11 @@ document.addEventListener("input", (event) => {
   }
   if (event.target.id === "chatSearch") {
     ui.search = event.target.value;
-    renderChats();
+    runGlobalSearch(ui.search);
+  }
+  if (event.target.id === "contactSearch") {
+    ui.contactSearch = event.target.value;
+    renderKontakRows();
   }
   if (["setThemeAccent", "setThemeChatBg"].includes(event.target.id)) {
     event.target.dataset.custom = "1";
@@ -2923,7 +3168,7 @@ document.addEventListener("change", (event) => {
     void runAction(async () => {
       const data = await api("POST", "/api/bot", { enabled });
       applyState(data, ["kontrolTop"]);
-      toast(enabled ? "bot nyala" : "bot mati");
+      toast(botToggleToast(enabled));
     });
   }
   if (event.target.id === "restoreFile" && event.target.files.length) {
@@ -3325,9 +3570,9 @@ el("contactInfoDrawer").addEventListener("click", async (event) => {
         mode: nextMode
       });
       applyState(data);
-      await syncAllowedListWithMode(contact.id, nextMode);
+      const syncResult = await syncAllowedListWithMode(contact.id, nextMode);
       renderInfoKontak();
-      toast("mode balas " + contact.name + " jadi " + MODE_LABELS[nextMode]);
+      toast(modeChangeToast(contact.name, nextMode, syncResult));
     });
     return;
   }
@@ -3679,8 +3924,6 @@ function connectEvents() {
           ui.messages.push(message);
           renderMessages();
         }
-      } else if (ui.activeJid) {
-        void loadMessages(ui.activeJid);
       }
     } catch (error) {
       refresh();

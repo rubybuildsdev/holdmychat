@@ -42,6 +42,7 @@ import {
   rejectProposal,
   saveMessage,
   saveSettings,
+  searchChatsAndMessages,
   setBotEnabled,
   setDashboardPin,
   setPresets,
@@ -391,6 +392,11 @@ export function startServer(): http.Server {
           const rawLimit = Number(url.searchParams.get("limit"));
           const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 10000) : 200;
           sendJson(response, 200, { messages: jid ? listMessages(jid, limit) : [] });
+          return;
+        }
+        if (method === "GET" && url.pathname === "/api/search") {
+          const q = (url.searchParams.get("q") ?? "").trim();
+          sendJson(response, 200, searchChatsAndMessages(q));
           return;
         }
         if (method === "POST" && url.pathname === "/api/presence/subscribe") {

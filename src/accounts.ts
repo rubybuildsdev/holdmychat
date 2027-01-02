@@ -255,6 +255,15 @@ CREATE TABLE IF NOT EXISTS stickers (
   ensureColumnOn(database, "messages", "quoted_text", "TEXT NOT NULL DEFAULT ''");
   ensureColumnOn(database, "messages", "quoted_sender", "TEXT NOT NULL DEFAULT ''");
   ensureColumnOn(database, "messages", "reactions_json", "TEXT NOT NULL DEFAULT '{}'");
+  database.exec(`
+CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages(chat_jid, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_wa_id ON messages(wa_id);
+CREATE INDEX IF NOT EXISTS idx_chats_pinned_last ON chats(pinned DESC, last_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chats_contact_id ON chats(contact_id);
+CREATE INDEX IF NOT EXISTS idx_contacts_pn_jid ON contacts(pn_jid);
+CREATE INDEX IF NOT EXISTS idx_contacts_lid_jid ON contacts(lid_jid);
+CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
+`);
   database.prepare("UPDATE contacts SET mode = 'auto' WHERE mode = 'draft'").run();
   const dupContacts = database.prepare("SELECT contact_id AS contactId FROM chats WHERE contact_id IS NOT NULL GROUP BY contact_id HAVING COUNT(*) > 1").all() as Array<{ contactId: number }>;
   for (const dup of dupContacts) {

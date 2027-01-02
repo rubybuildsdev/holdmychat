@@ -24,6 +24,7 @@ export const db: Database.Database = new Proxy({} as Database.Database, {
 
 export type Level = "negative" | "stranger" | "kenalan" | "akrab" | "super";
 export type ContactMode = "auto" | "off" | "block";
+export type ChatReplyState = "auto" | "silent" | "block";
 
 export type ModelSetting = {
   name: string;
@@ -108,6 +109,7 @@ export type ChatRow = {
   contactId: number | null;
   archived: number;
   pinned: number;
+  replyState: ChatReplyState;
 };
 
 export type MessageRow = {
@@ -340,15 +342,51 @@ export function listLogs(limit = 100): LogRow[] {
   return rows.reverse();
 }
 
+const IGNORED_SYSTEM_PHONES = new Set(["0", "13135550002"]);
+
 export function normalizePhone(value: string): string {
   let digits = String(value ?? "").replace(/\D/g, "");
+  if (digits.length < 6) return "";
   if (digits.startsWith("0")) digits = `62${digits.slice(1)}`;
   return digits;
 }
 
+export function isIgnoredSystemJid(jid: string | null | undefined): boolean {
+  if (!jid) return true;
+  const clean = String(jid).trim().toLowerCase();
+  if (!clean || clean === "status@broadcast" || clean.endsWith("@broadcast") || clean.endsWith("@newsletter")) return true;
+  const userPart = clean.split("@")[0].split(":")[0];
+  if (IGNORED_SYSTEM_PHONES.has(userPart)) return true;
+  if (clean.endsWith("@s.whatsapp.net")) {
+    const digits = userPart.replace(/\D/g, "");
+    if (digits.length < 6) return true;
+  }
+  return false;
+}
+
+function normalizeUserJid(jid: string | null | undefined): string | null {
+  if (!jid) return null;
+  const trimmed = String(jid).trim();
+  if (!trimmed || !trimmed.includes("@")) return null;
+  const [rawUser, domain] = trimmed.split("@");
+  const user = rawUser.split(":")[0];
+  if (!user || !domain) return null;
+  return `${user}@${domain}`;
+}
+
+function isGenericContactName(name: string | null | undefined): boolean {
+  const trimmed = String(name ?? "").trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === "kontak baru" || lower === "tanpa nama") return true;
+  return /^[\d\s+\-().@]+$/.test(trimmed);
+}
+
 export function phoneFromJid(jid: string | null | undefined): string {
-  if (!jid || !jid.endsWith("@s.whatsapp.net")) return "";
-  return normalizePhone(jid.split("@")[0]);
+  const clean = normalizeUserJid(jid);
+  if (!clean || !clean.endsWith("@s.whatsapp.net")) return "";
+  if (isIgnoredSystemJid(clean)) return "";
+  return normalizePhone(clean.split("@")[0]);
 }
 
 const contactSelect = `
@@ -391,7 +429,7 @@ export type ContactInput = {
   lidJid?: string | null;
 };
 
-export function createContact(input: ContactInput): ContactRow {
+export function createContact(input: ContactInput, silent = false): ContactRow {
   const phone = normalizePhone(input.phone);
   const now = Date.now();
   const result = db.prepare(`
@@ -410,11 +448,11 @@ export function createContact(input: ContactInput): ContactRow {
     now
   );
   const contact = getContact(Number(result.lastInsertRowid)) as ContactRow;
-  broadcast("contacts", listContacts());
+  if (!silent) broadcast("contacts", listContacts());
   return contact;
 }
 
-export function updateContact(id: number, input: Partial<ContactInput>): ContactRow | null {
+export function updateContact(id: number, input: Partial<ContactInput>, silent = false): ContactRow | null {
   const current = getContact(id);
   if (!current) return null;
   const phone = input.phone !== undefined ? normalizePhone(input.phone) : current.phone;
@@ -434,19 +472,200 @@ export function updateContact(id: number, input: Partial<ContactInput>): Contact
     Date.now(),
     id
   );
-  broadcast("contacts", listContacts());
+  if (!silent) broadcast("contacts", listContacts());
   return getContact(id);
 }
 
-export function deleteContact(id: number): void {
+export function deleteContact(id: number, silent = false): void {
   db.prepare("DELETE FROM memories WHERE contact_id = ?").run(id);
   db.prepare("DELETE FROM memory_proposals WHERE contact_id = ?").run(id);
   db.prepare("UPDATE chats SET contact_id = NULL WHERE contact_id = ?").run(id);
   db.prepare("DELETE FROM contacts WHERE id = ?").run(id);
-  broadcast("contacts", listContacts());
+  if (!silent) broadcast("contacts", listContacts());
 }
 
-export function ensureContactForChat(jid: string, altJid: string | null, name: string): ContactRow {
+function contactRichnessScore(contact: ContactRow): number {
+  let score = 0;
+  if (contact.level !== "stranger") score += 4;
+  if (contact.mode !== "auto") score += 4;
+  if (contact.insideJokes.trim()) score += 3;
+  if (contact.notes.trim()) score += 3;
+  if (!isGenericContactName(contact.name)) score += 2;
+  if (contact.phone) score += 1;
+  return score;
+}
+
+function mergeContacts(idA: number, idB: number): ContactRow | null {
+  if (idA === idB) return getContact(idA);
+  const a = getContact(idA);
+  const b = getContact(idB);
+  if (!a) return b;
+  if (!b) return a;
+  const [primary, dup] = contactRichnessScore(b) > contactRichnessScore(a) ? [b, a] : [a, b];
+  const mergedPhone = primary.phone || dup.phone;
+  const mergedPnJid = mergedPhone ? `${mergedPhone}@s.whatsapp.net` : (primary.pnJid || dup.pnJid);
+  const mergedLidJid = primary.lidJid || dup.lidJid;
+  const mergedName = !isGenericContactName(primary.name)
+    ? primary.name
+    : (!isGenericContactName(dup.name) ? dup.name : (primary.name || dup.name || mergedPhone || "tanpa nama"));
+  const mergedLevel = primary.level !== "stranger" ? primary.level : dup.level;
+  const mergedMode = primary.mode !== "auto" ? primary.mode : dup.mode;
+  const mergedJokes = [primary.insideJokes.trim(), dup.insideJokes.trim()].filter(Boolean).join("\n").slice(0, 2000);
+  const mergedNotes = [primary.notes.trim(), dup.notes.trim()].filter(Boolean).join("\n").slice(0, 2000);
+
+  db.prepare(`
+    UPDATE contacts SET name = ?, phone = ?, pn_jid = ?, lid_jid = ?, level = ?, inside_jokes = ?, notes = ?, mode = ?, updated_at = ?
+    WHERE id = ?
+  `).run(mergedName.slice(0, 80), mergedPhone, mergedPnJid, mergedLidJid, mergedLevel, mergedJokes, mergedNotes, mergedMode, Date.now(), primary.id);
+
+  db.prepare("UPDATE memories SET contact_id = ? WHERE contact_id = ?").run(primary.id, dup.id);
+  db.prepare("UPDATE memory_proposals SET contact_id = ? WHERE contact_id = ?").run(primary.id, dup.id);
+  db.prepare("UPDATE chats SET contact_id = ? WHERE contact_id = ?").run(primary.id, dup.id);
+
+  const chatRows = db.prepare(`
+    SELECT jid, alt_jid AS altJid, name, last_message AS lastMessage, last_at AS lastAt, unread, pinned, archived
+    FROM chats WHERE contact_id = ? ORDER BY last_at DESC
+  `).all(primary.id) as Array<{ jid: string; altJid: string | null; name: string; lastMessage: string; lastAt: number; unread: number; pinned: number; archived: number }>;
+
+  if (chatRows.length > 1) {
+    const mainChat = chatRows[0];
+    let unreadSum = mainChat.unread;
+    let pinnedVal = mainChat.pinned;
+    let archivedVal = mainChat.archived;
+    let altJid = mainChat.altJid;
+    let chatName = !isGenericContactName(mainChat.name) ? mainChat.name : mergedName;
+    for (const extra of chatRows.slice(1)) {
+      unreadSum += extra.unread;
+      if (extra.pinned) pinnedVal = 1;
+      if (!extra.archived) archivedVal = 0;
+      if (!altJid && extra.jid !== mainChat.jid) altJid = extra.jid;
+      if (isGenericContactName(chatName) && !isGenericContactName(extra.name)) chatName = extra.name;
+      db.prepare("UPDATE messages SET chat_jid = ? WHERE chat_jid = ?").run(mainChat.jid, extra.jid);
+      db.prepare("DELETE FROM chats WHERE jid = ?").run(extra.jid);
+    }
+    db.prepare("UPDATE chats SET alt_jid = COALESCE(?, alt_jid), name = ?, unread = ?, pinned = ?, archived = ? WHERE jid = ?").run(
+      altJid,
+      chatName,
+      unreadSum,
+      pinnedVal,
+      archivedVal,
+      mainChat.jid
+    );
+  } else if (chatRows.length === 1 && isGenericContactName(chatRows[0].name) && !isGenericContactName(mergedName)) {
+    db.prepare("UPDATE chats SET name = ? WHERE jid = ?").run(mergedName, chatRows[0].jid);
+  }
+
+  db.prepare("DELETE FROM contacts WHERE id = ?").run(dup.id);
+  return getContact(primary.id);
+}
+
+export function syncWhatsAppContact(
+  input: { id?: string; lid?: string; phoneNumber?: string; name?: string; notify?: string; verifiedName?: string },
+  options?: { silent?: boolean; createIfMissing?: boolean }
+): ContactRow | null {
+  const silent = Boolean(options?.silent);
+  const createIfMissing = Boolean(options?.createIfMissing);
+  const candidates = [normalizeUserJid(input.id), normalizeUserJid(input.phoneNumber), normalizeUserJid(input.lid)].filter(Boolean) as string[];
+  const pnJid = candidates.find((item) => item.endsWith("@s.whatsapp.net")) ?? null;
+  const lidJid = candidates.find((item) => item.endsWith("@lid")) ?? null;
+  if (!pnJid && !lidJid) return null;
+  if (pnJid && isIgnoredSystemJid(pnJid)) return null;
+  if (lidJid && isIgnoredSystemJid(lidJid)) return null;
+  const phone = pnJid ? phoneFromJid(pnJid) : "";
+  const preferredName = String(input.name || input.verifiedName || input.notify || "").trim().slice(0, 80);
+
+  const byPn = pnJid ? findContactByJids(pnJid, null) : null;
+  const byLid = lidJid ? findContactByJids(lidJid, null) : null;
+  let existing: ContactRow | null = byPn ?? byLid;
+  if (byPn && byLid && byPn.id !== byLid.id) {
+    existing = mergeContacts(byPn.id, byLid.id);
+  }
+
+  if (existing) {
+    const patch: Partial<ContactInput> = {};
+    if (lidJid && !existing.lidJid) patch.lidJid = lidJid;
+    if (phone && !existing.phone) patch.phone = phone;
+    if (preferredName && !isGenericContactName(preferredName) && isGenericContactName(existing.name)) {
+      patch.name = preferredName;
+    }
+    const updated = Object.keys(patch).length > 0 ? (updateContact(existing.id, patch, silent) ?? existing) : existing;
+    if (preferredName && !isGenericContactName(preferredName)) {
+      const chat = db.prepare("SELECT jid, name FROM chats WHERE contact_id = ? LIMIT 1").get(updated.id) as { jid: string; name: string } | undefined;
+      if (chat && isGenericContactName(chat.name)) {
+        db.prepare("UPDATE chats SET name = ? WHERE jid = ?").run(preferredName, chat.jid);
+      }
+    }
+    return updated;
+  }
+
+  if (!createIfMissing) return null;
+  return createContact({
+    name: preferredName || phone || (lidJid ? lidJid.split("@")[0] : "kontak baru"),
+    phone,
+    level: "stranger",
+    insideJokes: "",
+    notes: "",
+    mode: "auto",
+    lidJid
+  }, silent);
+}
+
+export function syncLidMapping(lid: string, pn: string, options?: { silent?: boolean }): void {
+  const cleanLid = lid.includes("@") ? normalizeUserJid(lid) : `${lid.split(":")[0]}@lid`;
+  const cleanPn = pn.includes("@") ? normalizeUserJid(pn) : `${pn.split(":")[0]}@s.whatsapp.net`;
+  if (!cleanLid || !cleanPn) return;
+  syncWhatsAppContact({ lid: cleanLid, phoneNumber: cleanPn }, { silent: options?.silent, createIfMissing: false });
+}
+
+export function cleanupSystemAndDuplicateContacts(): void {
+  const badChats = db.prepare("SELECT jid, contact_id AS contactId FROM chats").all() as Array<{ jid: string; contactId: number | null }>;
+  for (const chat of badChats) {
+    if (!isIgnoredSystemJid(chat.jid)) continue;
+    db.prepare("DELETE FROM messages WHERE chat_jid = ?").run(chat.jid);
+    db.prepare("DELETE FROM chats WHERE jid = ?").run(chat.jid);
+    if (chat.contactId) deleteContact(chat.contactId, true);
+  }
+  const allContacts = listContacts();
+  for (const contact of allContacts) {
+    const isBadPn = Boolean(contact.pnJid && isIgnoredSystemJid(contact.pnJid));
+    const isBadLegacyZero = (contact.phone === "62" || contact.phone === "0" || contact.phone === "") && contact.name.trim() === "0";
+    const isBadMetaAi = contact.phone === "13135550002" || contact.name.trim() === "13135550002";
+    if (isBadPn || isBadLegacyZero || isBadMetaAi) {
+      const linkedChats = db.prepare("SELECT jid FROM chats WHERE contact_id = ?").all(contact.id) as Array<{ jid: string }>;
+      for (const linked of linkedChats) {
+        db.prepare("DELETE FROM messages WHERE chat_jid = ?").run(linked.jid);
+        db.prepare("DELETE FROM chats WHERE jid = ?").run(linked.jid);
+      }
+      deleteContact(contact.id, true);
+    }
+  }
+  const remaining = listContacts();
+  const byPhone = new Map<string, number>();
+  const byLid = new Map<string, number>();
+  for (const contact of remaining) {
+    if (!getContact(contact.id)) continue;
+    if (contact.phone) {
+      const prevId = byPhone.get(contact.phone);
+      if (prevId && prevId !== contact.id) {
+        const merged = mergeContacts(prevId, contact.id);
+        if (merged) byPhone.set(contact.phone, merged.id);
+        continue;
+      }
+      byPhone.set(contact.phone, contact.id);
+    }
+    if (contact.lidJid) {
+      const prevId = byLid.get(contact.lidJid);
+      if (prevId && prevId !== contact.id) {
+        const merged = mergeContacts(prevId, contact.id);
+        if (merged) byLid.set(contact.lidJid, merged.id);
+        continue;
+      }
+      byLid.set(contact.lidJid, contact.id);
+    }
+  }
+}
+
+export function ensureContactForChat(jid: string, altJid: string | null, name: string, silent = false): ContactRow {
   const existing = findContactByJids(jid, altJid);
   if (existing) {
     const patch: Partial<ContactInput> = {};
@@ -454,7 +673,8 @@ export function ensureContactForChat(jid: string, altJid: string | null, name: s
     if (altJid?.endsWith("@lid") && !existing.lidJid) patch.lidJid = altJid;
     const phone = phoneFromJid(jid) || phoneFromJid(altJid);
     if (phone && !existing.phone) patch.phone = phone;
-    if (Object.keys(patch).length > 0) return updateContact(existing.id, patch) as ContactRow;
+    if (name && !isGenericContactName(name) && isGenericContactName(existing.name)) patch.name = name;
+    if (Object.keys(patch).length > 0) return updateContact(existing.id, patch, silent) as ContactRow;
     return existing;
   }
   const phone = phoneFromJid(jid) || phoneFromJid(altJid);
@@ -467,14 +687,163 @@ export function ensureContactForChat(jid: string, altJid: string | null, name: s
     notes: "",
     mode: "auto",
     lidJid
-  });
+  }, silent);
+}
+
+export function resolveChatReplyState(input: {
+  jid: string;
+  altJid: string | null;
+  contact: ContactRow | null;
+  settings?: AppSettings;
+  isAdmin?: boolean;
+}): ChatReplyState {
+  const { jid, altJid, contact } = input;
+  if (contact?.mode === "block") return "block";
+  if (contact?.mode === "off") return "silent";
+  const settings = input.settings ?? getSettings();
+  const candidatePhones = [contact?.phone ?? "", phoneFromJid(jid), phoneFromJid(altJid)].filter(Boolean);
+  const adminPhone = normalizePhone(settings.adminPhone);
+  const admin = input.isAdmin ?? (Boolean(adminPhone) && candidatePhones.includes(adminPhone));
+  if (admin) return "auto";
+  if (settings.replyScope === "selected") {
+    const allowedByContact = contact ? settings.replyAllowedContactIds.includes(contact.id) : false;
+    const allowedByPhone = candidatePhones.some((phone) => settings.replyAllowedPhones.includes(phone));
+    if (!allowedByContact && !allowedByPhone) return "silent";
+  }
+  if (settings.replyScope === "except") {
+    const excludedByContact = contact ? settings.replyExcludedContactIds.includes(contact.id) : false;
+    const excludedByPhone = candidatePhones.some((phone) => settings.replyExcludedPhones.includes(phone));
+    if (excludedByContact || excludedByPhone) return "silent";
+  }
+  return "auto";
+}
+
+export type SearchMessageRow = {
+  id: number;
+  waId: string;
+  chatJid: string;
+  fromMe: boolean;
+  senderName: string;
+  text: string;
+  createdAt: number;
+  chatName: string;
+};
+
+function buildContactLookup() {
+  const contacts = listContacts();
+  const byId = new Map(contacts.map((contact) => [contact.id, contact]));
+  const byJid = new Map<string, ContactRow>();
+  const byPhone = new Map<string, ContactRow>();
+  for (const contact of contacts) {
+    if (contact.pnJid) byJid.set(contact.pnJid, contact);
+    if (contact.lidJid) byJid.set(contact.lidJid, contact);
+    if (contact.phone) byPhone.set(contact.phone, contact);
+  }
+  const resolve = (jid: string, altJid: string | null, contactId: number | null) =>
+    (contactId ? byId.get(contactId) : undefined)
+    ?? byJid.get(jid)
+    ?? (altJid ? byJid.get(altJid) : undefined)
+    ?? byPhone.get(phoneFromJid(jid))
+    ?? byPhone.get(phoneFromJid(altJid))
+    ?? null;
+  return { resolve };
 }
 
 export function listChats(): ChatRow[] {
-  return db.prepare(`
+  const rows = db.prepare(`
     SELECT jid, alt_jid AS altJid, name, last_message AS lastMessage, last_at AS lastAt, unread, contact_id AS contactId, archived, pinned
-    FROM chats ORDER BY pinned DESC, last_at DESC LIMIT 100
-  `).all() as ChatRow[];
+    FROM chats ORDER BY pinned DESC, last_at DESC LIMIT 300
+  `).all() as Array<Omit<ChatRow, "replyState">>;
+  const lookup = buildContactLookup();
+  const settings = getSettings();
+  return rows.map((row) => {
+    const contact = lookup.resolve(row.jid, row.altJid, row.contactId);
+    return {
+      ...row,
+      replyState: resolveChatReplyState({ jid: row.jid, altJid: row.altJid, contact, settings })
+    };
+  });
+}
+
+export function searchChatsAndMessages(rawQuery: string, limitChats = 20, limitMessages = 40): { chats: ChatRow[]; messages: SearchMessageRow[] } {
+  const q = rawQuery.trim();
+  if (!q) return { chats: [], messages: [] };
+  const lower = q.toLowerCase();
+  const escaped = q.replace(/[\\%_]/g, "\\$&");
+  const pattern = `%${escaped}%`;
+  const lookup = buildContactLookup();
+  const settings = getSettings();
+
+  const allChatRows = db.prepare(`
+    SELECT jid, alt_jid AS altJid, name, last_message AS lastMessage, last_at AS lastAt, unread, contact_id AS contactId, archived, pinned
+    FROM chats ORDER BY pinned DESC, last_at DESC
+  `).all() as Array<Omit<ChatRow, "replyState">>;
+
+  const chats: ChatRow[] = [];
+  for (const row of allChatRows) {
+    const contact = lookup.resolve(row.jid, row.altJid, row.contactId);
+    const haystack = [
+      row.name,
+      row.jid,
+      row.altJid ?? "",
+      contact?.name ?? "",
+      contact?.phone ?? ""
+    ].join(" ").toLowerCase();
+    if (haystack.includes(lower)) {
+      chats.push({
+        ...row,
+        replyState: resolveChatReplyState({ jid: row.jid, altJid: row.altJid, contact, settings })
+      });
+      if (chats.length >= limitChats) break;
+    }
+  }
+
+  const msgRows = db.prepare(`
+    SELECT
+      m.id,
+      m.wa_id AS waId,
+      m.chat_jid AS chatJid,
+      m.from_me AS fromMeRaw,
+      m.sender_name AS senderName,
+      m.text,
+      m.created_at AS createdAt,
+      c.name AS chatName,
+      c.alt_jid AS chatAltJid,
+      c.contact_id AS contactId
+    FROM messages m
+    LEFT JOIN chats c ON c.jid = m.chat_jid
+    WHERE m.text LIKE ? ESCAPE '\\'
+    ORDER BY m.created_at DESC, m.id DESC
+    LIMIT ?
+  `).all(pattern, limitMessages) as Array<{
+    id: number;
+    waId: string;
+    chatJid: string;
+    fromMeRaw: number;
+    senderName: string;
+    text: string;
+    createdAt: number;
+    chatName: string | null;
+    chatAltJid: string | null;
+    contactId: number | null;
+  }>;
+
+  const messages: SearchMessageRow[] = msgRows.map((row) => {
+    const contact = lookup.resolve(row.chatJid, row.chatAltJid, row.contactId);
+    const fallbackName = row.chatName || phoneFromJid(row.chatJid) || row.chatJid;
+    return {
+      id: row.id,
+      waId: row.waId,
+      chatJid: row.chatJid,
+      fromMe: row.fromMeRaw === 1,
+      senderName: row.senderName,
+      text: row.text,
+      createdAt: row.createdAt,
+      chatName: contact?.name || fallbackName
+    };
+  });
+
+  return { chats, messages };
 }
 
 function parseReactions(raw: string | null | undefined): Record<string, string> {
@@ -577,10 +946,11 @@ export type IncomingMessage = {
   quotedWaId?: string;
   quotedText?: string;
   quotedSender?: string;
+  silent?: boolean;
 };
 
 export function saveMessage(input: IncomingMessage): MessageRow | null {
-  const contact = ensureContactForChat(input.chatJid, input.altJid, input.fromMe ? "" : input.chatName);
+  const contact = ensureContactForChat(input.chatJid, input.altJid, input.fromMe ? "" : input.chatName, Boolean(input.silent));
   const existingByContact = db.prepare(`
     SELECT jid, alt_jid AS altJid, name FROM chats
     WHERE jid = ? OR alt_jid = ? OR (? IS NOT NULL AND (jid = ? OR alt_jid = ?)) OR contact_id = ?
@@ -617,17 +987,18 @@ export function saveMessage(input: IncomingMessage): MessageRow | null {
   if (insert.changes === 0) return null;
 
   const name = input.chatName || existingByContact?.name || contact.name || canonicalJid.split("@")[0];
+  const unreadInc = input.fromMe || input.silent ? 0 : 1;
   db.prepare(`
     INSERT INTO chats (jid, alt_jid, name, last_message, last_at, unread, contact_id)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(jid) DO UPDATE SET
       alt_jid = COALESCE(excluded.alt_jid, chats.alt_jid),
       name = excluded.name,
-      last_message = excluded.last_message,
-      last_at = excluded.last_at,
+      last_message = CASE WHEN excluded.last_at >= chats.last_at THEN excluded.last_message ELSE chats.last_message END,
+      last_at = CASE WHEN excluded.last_at >= chats.last_at THEN excluded.last_at ELSE chats.last_at END,
       unread = chats.unread + excluded.unread,
       contact_id = excluded.contact_id
-  `).run(canonicalJid, mergedAltJid, name, input.text, input.createdAt, input.fromMe ? 0 : 1, contact.id);
+  `).run(canonicalJid, mergedAltJid, name, input.text, input.createdAt, unreadInc, contact.id);
 
   const row: MessageRow = {
     id: Number(insert.lastInsertRowid),
@@ -648,8 +1019,10 @@ export function saveMessage(input: IncomingMessage): MessageRow | null {
     quotedSender,
     reactions: {}
   };
-  broadcast("message", row);
-  broadcast("chats", listChats());
+  if (!input.silent) {
+    broadcast("message", row);
+    broadcast("chats", listChats());
+  }
   return row;
 }
 

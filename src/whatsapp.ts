@@ -20,13 +20,19 @@ import { accountDir, currentAccountId, getAccount, listAccounts, runWithAccount,
 import { queueIncoming, setSender } from "./bot.js";
 import {
   addLog,
+  cleanupSystemAndDuplicateContacts,
   getMessageByWaId,
   getRawWaMessageJson,
   getSettings,
+  isIgnoredSystemJid,
+  listChats,
+  listContacts,
   markMessageDeletedBySender,
   saveMessage,
   saveRawWaMessage,
   setMessageReaction,
+  syncLidMapping,
+  syncWhatsAppContact,
   updateContact,
   updateMessageReceiptStatus,
   type ContactRow
@@ -388,31 +394,65 @@ async function syncAccountWaAvatar(accountId: string, socket: WASocket): Promise
   } catch {}
 }
 
-async function handleMessage(accountId: string, socket: WASocket, message: WAMessage): Promise<void> {
+function hasRenderableContent(content: ReturnType<typeof normalizeMessageContent>): boolean {
+  if (!content) return false;
+  return Boolean(
+    content.conversation ||
+    content.extendedTextMessage?.text ||
+    content.imageMessage ||
+    content.ptvMessage ||
+    content.videoMessage ||
+    content.documentMessage ||
+    content.audioMessage ||
+    content.stickerMessage ||
+    content.locationMessage ||
+    content.liveLocationMessage ||
+    content.contactMessage ||
+    content.contactsArrayMessage ||
+    content.buttonsResponseMessage ||
+    content.listResponseMessage ||
+    content.templateButtonReplyMessage ||
+    content.pollCreationMessage ||
+    content.pollCreationMessageV2 ||
+    content.pollCreationMessageV3
+  );
+}
+
+async function handleMessage(accountId: string, socket: WASocket, message: WAMessage, options?: { syncOnly?: boolean }): Promise<void> {
+  const syncOnly = Boolean(options?.syncOnly);
   const jid = message.key.remoteJid;
   const viewOnceStub = isViewOnceStubMessage(message);
   if (!jid || (!message.message && !viewOnceStub)) return;
 
   if (jid.endsWith("@g.us")) {
-    if (getSettings().groupMode === "log") addLog("info", "pesan grup diabaikan");
+    if (!syncOnly && getSettings().groupMode === "log") addLog("info", "pesan grup diabaikan");
     return;
   }
   if (!isPnUser(jid) && !isLidUser(jid)) {
-    addLog("info", "pesan bukan chat pribadi diabaikan");
+    if (!syncOnly) addLog("info", "pesan bukan chat pribadi diabaikan");
     return;
   }
+  const altJid = message.key.remoteJidAlt ?? null;
+  if (isIgnoredSystemJid(jid) || (altJid && isIgnoredSystemJid(altJid))) return;
 
   const viewOnce = viewOnceStub || isViewOnceMessage(message.message);
   const content = normalizeMessageContent(message.message);
   if (content?.protocolMessage) {
     if (content.protocolMessage.type === 0 && content.protocolMessage.key?.id) {
       markMessageDeletedBySender(content.protocolMessage.key.id, jid);
-      addLog("info", "pesan asli dihapus pengirim, tetap disimpan di dashboard");
+      if (!syncOnly) addLog("info", "pesan asli dihapus pengirim, tetap disimpan di dashboard");
     }
     return;
   }
-
-  const altJid = message.key.remoteJidAlt ?? null;
+  if (content?.reactionMessage) {
+    const targetWaId = content.reactionMessage.key?.id;
+    if (targetWaId) {
+      const reactor = message.key.fromMe ? "me" : normalizePresenceJid(message.key.participant || jid);
+      setMessageReaction(targetWaId, reactor, String(content.reactionMessage.text ?? ""));
+    }
+    return;
+  }
+  if (!viewOnceStub && !hasRenderableContent(content)) return;
   const fromMe = Boolean(message.key.fromMe);
   const owner = getAccount(accountId)?.ownerName || "Pemilik";
   const senderName = fromMe ? owner : (message.pushName ?? "");
@@ -421,9 +461,9 @@ async function handleMessage(accountId: string, socket: WASocket, message: WAMes
   const text = extractText(message, viewOnce);
   const timestamp = Number(message.messageTimestamp ?? Math.floor(Date.now() / 1000)) * 1000;
   const waId = message.key.id ?? `${jid}-${timestamp}-${text}`;
-  if (message.message) storeRawMessage(accountId, waId, message.message);
+  if (message.message && !syncOnly) storeRawMessage(accountId, waId, message.message);
   const quoted = extractQuotedInfo(message, owner, fallbackName);
-  const savedMedia = viewOnce ? { mediaUrl: "", localPath: "", mimeType: "" } : await saveMedia(accountId, socket, message, false);
+  const savedMedia = viewOnce || syncOnly ? { mediaUrl: "", localPath: "", mimeType: "" } : await saveMedia(accountId, socket, message, false);
 
   const saved = saveMessage({
     waId,
@@ -439,11 +479,12 @@ async function handleMessage(accountId: string, socket: WASocket, message: WAMes
     viewOnce,
     quotedWaId: quoted.quotedWaId,
     quotedText: quoted.quotedText,
-    quotedSender: quoted.quotedSender
+    quotedSender: quoted.quotedSender,
+    silent: syncOnly
   });
   if (!saved) return;
 
-  if (fromMe) {
+  if (fromMe || syncOnly) {
     return;
   }
   const entry = ensureState(accountId);
@@ -593,7 +634,10 @@ export async function connectAccount(accountId: string): Promise<void> {
         if (connection === "open") {
           entry.connecting = false;
           entry.reconnectAttempts = 0;
+          cleanupSystemAndDuplicateContacts();
           setConnection(accountId, "open");
+          broadcast("contacts", listContacts(), accountId);
+          broadcast("chats", listChats(), accountId);
           addLog("info", "WhatsApp terhubung, sesi tersimpan lokal");
           void syncAccountWaAvatar(accountId, sock);
         }
@@ -621,10 +665,82 @@ export async function connectAccount(accountId: string): Promise<void> {
       });
     });
     sock.ev.on("messages.upsert", ({ messages, type }) => {
-      if (type !== "notify") return;
+      const syncOnly = type !== "notify";
+      if (syncOnly) {
+        void runWithAccount(accountId, async () => {
+          for (const message of messages) {
+            await handleMessage(accountId, sock, message, { syncOnly: true });
+          }
+          broadcast("contacts", listContacts(), accountId);
+          broadcast("chats", listChats(), accountId);
+        });
+        return;
+      }
       for (const message of messages) {
         void runWithAccount(accountId, () => handleMessage(accountId, sock, message));
       }
+    });
+    sock.ev.on("messaging-history.set", ({ chats, contacts, messages }) => {
+      void runWithAccount(accountId, async () => {
+        cleanupSystemAndDuplicateContacts();
+        const activeJids = new Set<string>();
+        for (const chat of chats ?? []) {
+          if (chat.id && (isPnUser(chat.id) || isLidUser(chat.id)) && !isIgnoredSystemJid(chat.id)) {
+            activeJids.add(chat.id);
+          }
+        }
+        for (const message of messages ?? []) {
+          const rJid = message.key.remoteJid;
+          const rAlt = message.key.remoteJidAlt;
+          if (rJid && (isPnUser(rJid) || isLidUser(rJid)) && !isIgnoredSystemJid(rJid)) activeJids.add(rJid);
+          if (rAlt && (isPnUser(rAlt) || isLidUser(rAlt)) && !isIgnoredSystemJid(rAlt)) activeJids.add(rAlt);
+        }
+        for (const contact of contacts ?? []) {
+          const createIfMissing = Boolean(
+            (contact.id && activeJids.has(contact.id)) ||
+            (contact.lid && activeJids.has(contact.lid)) ||
+            (contact.phoneNumber && activeJids.has(contact.phoneNumber))
+          );
+          syncWhatsAppContact(contact, { silent: true, createIfMissing });
+        }
+        const sorted = [...(messages ?? [])].sort((a, b) => Number(a.messageTimestamp ?? 0) - Number(b.messageTimestamp ?? 0));
+        for (const message of sorted) {
+          await handleMessage(accountId, sock, message, { syncOnly: true });
+        }
+        broadcast("contacts", listContacts(), accountId);
+        broadcast("chats", listChats(), accountId);
+        if (sorted.length || (contacts && contacts.length)) {
+          addLog("info", `sinkronisasi riwayat WhatsApp selesai (${sorted.length} pesan, ${contacts?.length ?? 0} kontak diproses)`);
+        }
+      });
+    });
+    sock.ev.on("contacts.upsert", (contacts) => {
+      if (!contacts || contacts.length === 0) return;
+      void runWithAccount(accountId, async () => {
+        for (const contact of contacts) {
+          syncWhatsAppContact(contact, { silent: true, createIfMissing: false });
+        }
+        broadcast("contacts", listContacts(), accountId);
+        broadcast("chats", listChats(), accountId);
+      });
+    });
+    sock.ev.on("contacts.update", (updates) => {
+      if (!updates || updates.length === 0) return;
+      void runWithAccount(accountId, async () => {
+        for (const contact of updates) {
+          syncWhatsAppContact(contact, { silent: true, createIfMissing: false });
+        }
+        broadcast("contacts", listContacts(), accountId);
+        broadcast("chats", listChats(), accountId);
+      });
+    });
+    sock.ev.on("lid-mapping.update", (mapping) => {
+      if (!mapping?.lid || !mapping?.pn) return;
+      void runWithAccount(accountId, async () => {
+        syncLidMapping(mapping.lid, mapping.pn, { silent: true });
+        broadcast("contacts", listContacts(), accountId);
+        broadcast("chats", listChats(), accountId);
+      });
     });
     sock.ev.on("presence.update", ({ id, presences }) => {
       if (!id || !presences) return;

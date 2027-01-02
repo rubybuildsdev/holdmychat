@@ -16,6 +16,7 @@ import {
   recordRequest,
   relevantMemories,
   requestCounts,
+  resolveChatReplyState,
   saveMessage,
   setBotEnabled,
   setMessageReaction,
@@ -227,31 +228,14 @@ async function processBatch(batch: Omit<PendingBatch, "timer">): Promise<void> {
       addLog("info", "chat pribadi masuk saat bot mati, tampil di kotak masuk");
       return;
     }
-    if (contact.mode === "block") {
-      addLog("info", `chat dari ${contact.name} diabaikan, kontak di block list`);
+    const replyState = resolveChatReplyState({ jid: batch.jid, altJid: batch.altJid, contact, settings, isAdmin: admin });
+    if (replyState === "block") {
+      addLog("info", `chat dari ${contact.name} diabaikan, kontak diblokir`);
       return;
     }
-    if (contact.mode === "off") {
-      addLog("info", `bot mati buat kontak ${contact.name}`);
+    if (replyState === "silent") {
+      addLog("info", `bot diam buat ${contact.name}`);
       return;
-    }
-    if (!admin && settings.replyScope === "selected") {
-      const candidatePhones = [contact.phone, phoneFromJid(batch.jid), phoneFromJid(batch.altJid)].filter(Boolean);
-      const allowedByContact = settings.replyAllowedContactIds.includes(contact.id);
-      const allowedByPhone = candidatePhones.some((phone) => settings.replyAllowedPhones.includes(phone));
-      if (!allowedByContact && !allowedByPhone) {
-        addLog("info", `chat dari ${contact.name} ga dibalas, mode hanya kontak terpilih aktif`);
-        return;
-      }
-    }
-    if (!admin && settings.replyScope === "except") {
-      const candidatePhones = [contact.phone, phoneFromJid(batch.jid), phoneFromJid(batch.altJid)].filter(Boolean);
-      const excludedByContact = settings.replyExcludedContactIds.includes(contact.id);
-      const excludedByPhone = candidatePhones.some((phone) => settings.replyExcludedPhones.includes(phone));
-      if (excludedByContact || excludedByPhone) {
-        addLog("info", `chat dari ${contact.name} ga dibalas, masuk daftar kecuali`);
-        return;
-      }
     }
 
     const decision = classifyMessage(incoming);
